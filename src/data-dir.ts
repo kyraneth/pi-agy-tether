@@ -1,7 +1,7 @@
 /**
- * On-disk identity for this package. The tether never touches the official
- * client's own `~/.gemini` tree: it keeps its own gemini home and links the
- * existing login into it (src/login.ts).
+ * On-disk identity for this package. Model work stays in a private gemini
+ * home and links the existing login into it (src/login.ts). Only the official
+ * client itself saves credentials, including when invoked by /agy-login.
  *
  * Ephemeral state lives in the process's private runtime directory, which is
  * created on first use and removed on exit. The data home holds only

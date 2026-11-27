@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6
+
+- Sign in to Google from Pi with `/agy-login`. The official Antigravity CLI shows the Google link and saves the login. Escape cancels the flow, and Pi checks the offered models after sign-in.
+
 ## 0.1.5
 
 - Keep Antigravity out of Pi’s working directory so large projects no longer trigger a recursive workspace scan. Pi’s tools still use the original directory.
@@ -34,7 +38,7 @@
 
 ## 0.1.0 — First release
 
-- Use Google's official `agy acp` in Pi with an existing official `agy login`. No API keys or separate account management.
+- Use Google's official `agy acp` in Pi with an existing official Antigravity sign-in. No API keys or separate account management.
 - Discover the Gemini model families and thinking levels agy advertises to the account. Keep Pi's tools, transcript and compaction, including image blocks across restart.
 - Reuse a successful agent proof per agy version and recipe format, while checking for agy's fallback every session. `PI_AGY_TETHER_VERIFY=always` runs the marker each time.
 - Put the gateway-refused Pi preface verbatim at the start of the first real user prompt, never in the system instructions or marker turn.

@@ -13,6 +13,7 @@ export interface CliStatus {
   offeredModels?: string[];
   configured?: { model: string; effort: string };
   loginLinked?: boolean;
+  loginAccount?: string;
   lastRetirement?: string[];
   lastError?: string;
 }
@@ -41,6 +42,7 @@ export function cliStatusLine(s: CliStatus = cliStatus()): string {
     `configured: ${s.configured ? `${s.configured.model} / effort ${s.configured.effort}` : "not observed"}`,
     `login: ${s.loginLinked ? "official login linked by reference" : "not observed"}`,
   ];
+  if (s.loginAccount) lines.push(`account reported at sign-in: ${s.loginAccount}`);
   if (s.lastRetirement?.length) lines.push(`last retirement: ${s.lastRetirement.join(", ")}`);
   if (s.lastError) lines.push(`last error: ${s.lastError}`);
   return lines.join("\n");

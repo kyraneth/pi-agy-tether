@@ -44,7 +44,7 @@ export async function linkHostLogin(
     const code = (error as NodeJS.ErrnoException).code;
     throw new Error(
       code === "ENOENT"
-        ? `agy login not found at ${real}. Run \`agy login\` with the official client first; the tether links that login and never creates one.`
+        ? `agy login not found at ${real}. Run /agy-login in Pi or \`agy acp --login\` in a terminal; only the official client saves the login.`
         : `agy login is not readable at ${real} (${code ?? "unknown error"}). Fix the official login; the tether does not copy or repair credentials.`,
     );
   }

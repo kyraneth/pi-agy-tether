@@ -11,7 +11,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { streamViaAcp } from "./src/provider.js";
 import { agyModels, setAgyCatalog } from "./src/cli-catalog.js";
-import { probeStartup, startupCatalog } from "./src/model-discovery.js";
+import { probeStartup, startupCatalog, writeCachedFamilies } from "./src/model-discovery.js";
+import { registerLoginCommand } from "./src/login-command.js";
 import { cliStatusLine, recordStatus } from "./src/cli-status.js";
 import { killAllProcesses, validateCliPresence } from "./src/process-manager.js";
 import { memoryGuardDoctor } from "./src/agy-memory.js";
@@ -58,6 +59,7 @@ export default async function (pi: ExtensionAPI) {
   let recordResultNotice: ((notice: ResultLossNotice) => void) | undefined;
   let recordUsageUnavailable: (() => void) | undefined;
   let search: NativeSearchSurface | undefined;
+  let refreshLoginCatalog: ((signal: AbortSignal) => Promise<string[]>) | undefined;
   const displayNativeSearch = nativeSearchEnabled() && !strictTransport();
   if (displayNativeSearch) {
     pi.registerEntryRenderer(NATIVE_SEARCH_NOTICE_ENTRY, () => new Text(NATIVE_SEARCH_NOTICE, 1, 0));
@@ -154,6 +156,17 @@ export default async function (pi: ExtensionAPI) {
     // installed build's own ACP answer: text-only until that handshake says the
     // build accepts images.
     pi.registerProvider(PROVIDER_ID, providerConfig(agyModels({ images: startup.image })));
+    refreshLoginCatalog = async signal => {
+      await retireAllCliProcesses("agy-login");
+      const { families, image } = await probeStartup(true, signal);
+      signal.throwIfAborted();
+      if (families.length) {
+        setAgyCatalog(families);
+        writeCachedFamilies(families);
+        pi.registerProvider(PROVIDER_ID, providerConfig(agyModels({ images: image })));
+      }
+      return families.map(family => family.id);
+    };
     if (startup.image === undefined) {
       void probeStartup(false).then(({ image }) => {
         if (image)
@@ -210,4 +223,15 @@ export default async function (pi: ExtensionAPI) {
     notify(err instanceof Error ? err.message : String(err));
     console.error(`[pi-agy-tether] Failed to register provider:`, err);
   }
+
+  registerLoginCommand(pi, async (account, signal) => {
+    // Never carry an account/model observation from an earlier login forward.
+    recordStatus({ loginAccount: account, offeredModels: undefined, loginLinked: false });
+    const offeredModels = await refreshLoginCatalog?.(signal) ?? [];
+    recordStatus({ offeredModels, loginLinked: offeredModels.length > 0 });
+    return [
+      account ? `agy signed in as ${account}.` : "agy completed sign-in but did not report an account name.",
+      `Offered models: ${offeredModels.length ? offeredModels.join(", ") : "not observed; see /agy-cli after starting an agy model"}`,
+    ].join("\n");
+  });
 }

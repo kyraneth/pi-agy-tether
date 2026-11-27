@@ -9,11 +9,14 @@ Pi owns the system prompt, tools, and conversation history. The tether starts `a
 You need Node.js 22 or newer, Pi 1.5.0 or newer, an Antigravity subscription, and the official `agy` executable on your `PATH`.
 
 ```sh
-agy login
 pi install npm:pi-agy-tether
 ```
 
-Start Pi and choose a model from **pi-agy-tether** in `/model`. The official CLI manages your login; the tether links to its login file rather than copying it or asking for an API key. If your login expires, run `agy login` again.
+## Sign in to Google
+
+In Pi, run `/agy-login`. Open the Google link that agy displays, then paste the authorization code or full redirect URL into the hidden input and press Enter. Press Escape to cancel. Pi shows the account if agy reports it and refreshes the models from agy. Choose a model from **pi-agy-tether** in `/model`, or use `/agy-cli` to check what agy offered.
+
+The command uses agy’s official `agy acp --login` flow, verified with agy 1.5.16. Run that same command in a terminal if you need agy’s own diagnostics. Only agy saves the login (by default at `~/.gemini/antigravity-cli/antigravity-oauth-token`); the tether links to it for model sessions without reading or copying it. If your login expires, run `/agy-login` again.
 
 ## Models
 

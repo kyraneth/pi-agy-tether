@@ -3,8 +3,8 @@
  *
  * The tether never launches the user's production configuration: it always
  * passes a private `--gemini-dir`, its own `--app-data-dir` leaf, a private
- * log file and auto-update off. The only thing shared with the official client
- * is the login (src/login.ts).
+ * log file and auto-update off for model work. Explicit sign-in is the only
+ * command that uses agy's own home so agy can save the official login there.
  */
 
 import spawn from "cross-spawn";
@@ -157,6 +157,15 @@ function acpArgs(): string[] {
  */
 export function spawnAcpProbe(cwd: string): ChildProcess {
   return spawn(resolveCli(), acpArgs(), {
+    cwd,
+    env: cliEnvironment(),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+/** The vendor's terminal auth mode; it saves the login in its own home. */
+export function spawnAgyLogin(cwd: string): ChildProcess {
+  return spawn(resolveCli(), ["acp", "--login"], {
     cwd,
     env: cliEnvironment(),
     stdio: ["pipe", "pipe", "pipe"],

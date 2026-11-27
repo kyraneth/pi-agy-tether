@@ -31,9 +31,9 @@ import {
 import { catalogCachePath, privateWorkspace } from "./data-dir.js";
 import { linkHostLogin } from "./login.js";
 import {
-  forceKillProcess,
   registerProcess,
   spawnAcpProbe,
+  stopProcess,
 } from "./process-manager.js";
 
 // v2 invalidates Gemini-only caches so upgrades rediscover every offered family.
@@ -93,16 +93,19 @@ export function writeCachedFamilies(
 }
 
 /** A cold catalog discovery also observes capabilities from its initialize. */
-export async function probeStartup(catalog: boolean): Promise<{ families: AgyFamily[]; image?: boolean }> {
+export async function probeStartup(catalog: boolean, signal?: AbortSignal): Promise<{ families: AgyFamily[]; image?: boolean }> {
   let proc: ReturnType<typeof spawnAcpProbe> | undefined;
   let client: AcpClient | undefined;
   let image: boolean | undefined;
+  const abort = () => { if (proc) void stopProcess(proc); };
   try {
     // Only session/new needs authentication. Initialize is local.
     if (catalog) await linkHostLogin();
+    signal?.throwIfAborted();
     const cwd = privateWorkspace("catalog");
     proc = spawnAcpProbe(cwd);
     registerProcess(proc);
+    signal?.addEventListener("abort", abort, { once: true });
     client = new AcpClient(proc, {
       onUpdate() {},
       onPermissionRequest: () => ({ outcome: "denied" }),
@@ -121,8 +124,9 @@ export async function probeStartup(catalog: boolean): Promise<{ families: AgyFam
   } catch {
     return { image, families: [] };
   } finally {
+    signal?.removeEventListener("abort", abort);
     client?.dispose();
-    forceKillProcess(proc);
+    if (proc) await stopProcess(proc);
   }
 }
 
