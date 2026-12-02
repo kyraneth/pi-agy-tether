@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8
+
+- Report token usage for Pi tool turns when using Antigravity CLI 1.5.12.
+
 ## 0.1.7
 
 - Use only documented ACP session fields and explain how the tether uses Antigravity under its terms of service.

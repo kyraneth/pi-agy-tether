@@ -4,6 +4,8 @@ import { acpUsage, type AcpPromptResult } from "./event-bridge.js";
 
 type Counts = ReturnType<typeof acpUsage>;
 const counters = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens"] as const;
+// Exact versions whose step schema reconciled with live ACP terminals.
+const verifiedStepUsageVersions = new Set(["1.5.12", "1.5.16"]);
 
 /** Read only requested protobuf scalars / a nested message; never decode step content. */
 function fields(bytes: Uint8Array, wanted: readonly number[]) {
@@ -46,9 +48,8 @@ function fields(bytes: Uint8Array, wanted: readonly number[]) {
 }
 
 function stepUsage(metadata: Uint8Array): Counts {
-  // agy 1.5.16 trajectory steps: LLM step (type 15), StepMetadata.usage (9).
-  // These tags were reconciled with all live ACP prompt terminals, not guessed
-  // from ratios or from the context-only `usage_update` token count.
+  // Verified trajectory schema: LLM step (type 15), StepMetadata.usage (9).
+  // `usage_update.used` checks the latest step total, not the spend breakdown.
   const bytes = fields(metadata, [9]).get(9);
   if (!(bytes instanceof Uint8Array)) throw new Error("no step usage");
   const tags = fields(bytes, [2, 3, 4, 5, 9]);
@@ -88,7 +89,7 @@ export class PromptUsage {
   private constructor(private path?: string, private cursor?: number) {}
 
   static begin(path: string, sessionId: string, version: string): PromptUsage {
-    if (version !== "1.5.16" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId))
+    if (!verifiedStepUsageVersions.has(version) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId))
       return new PromptUsage();
     const db = join(path, "conversations", `${sessionId}.db`);
     const cursor = readDatabase(db, connection => connection.prepare(
