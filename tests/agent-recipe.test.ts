@@ -85,9 +85,8 @@ describe("writeAgentRecipe", () => {
     const { name, path, marker, text } = write("You are a coding assistant running inside pi.");
     expect(path).toBe(recipePath(name));
     expect(text).toContain(`name: ${name}`);
-    expect(text).toContain("inheritMcp: false");
-    expect(text).toContain("inheritCustomizations: false");
     expect(text).toContain("excludeDefaultComponents: true");
+    expect(text).not.toMatch(/^(disabledTools|inheritMcp|inheritCustomizations|agents):/m);
     expect(text).toContain("tools: []");
     expect(text).toContain(`Tether session marker: ${marker}`);
   });

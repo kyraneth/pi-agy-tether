@@ -11,9 +11,9 @@
  *      exact marker does not come back;
  *   3. refuses when the agy log reports the fallback.
  *
- * The recipe uses
- * `excludeDefaultComponents`, no inherited MCP or customizations, and either
- * the Pi MCP surface plus zero or one explicitly allowed native tool.
+ * The recipe declares Pi's MCP surface and zero or one permitted native
+ * tool. Antigravity's always-offered task and resource tools are blocked by
+ * the private pre-tool hook (see process-manager.ts).
  */
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -22,7 +22,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { geminiDir } from "./data-dir.js";
 
 // Bump when agent discovery, format or binding instructions change.
-const RECIPE_FORMAT = 4;
+const RECIPE_FORMAT = 5;
 
 /** Private pass filename for the version reported by this binary's handshake. */
 export type NativeTool = "generate_image" | "search_web";
@@ -135,9 +135,8 @@ export function recipePath(name: string): string {
 }
 
 /**
- * Write the recipe. The body is Pi's system prompt (the vendor's own prompt is
- * excluded by the frontmatter), followed by the tether's fixed instructions and
- * the marker sentence.
+ * Write the recipe. The body is Pi's system prompt followed by the tether's
+ * fixed instructions and the marker sentence.
  */
 export function writeAgentRecipe(input: RecipeInput): WrittenRecipe {
   const { systemPrompt, preface } = splitRefusedPrompt(input.systemPrompt);
@@ -151,14 +150,13 @@ export function writeAgentRecipe(input: RecipeInput): WrittenRecipe {
     "description: Pi-owned model runtime with explicit-only MCP",
     "mainAgent: true",
     "subagent: false",
+    // Removing this increased Hydrogen's marker-turn input on agy 1.5.12.
     "excludeDefaultComponents: true",
-    "inheritMcp: false",
-    "inheritCustomizations: false",
+    // Do not disable inherited customizations: doing so skips the private
+    // pre-tool hook. The private home contains no user customizations.
     `tools: [${input.nativeTool ?? ""}]`,
-    "disabledTools: [list_resources, read_resource, manage_task]",
     "skills: []",
     "plugins: []",
-    "agents: []",
     "commandExecutionPolicy: sandbox",
     ...(server ? [
       "mcpServers:",

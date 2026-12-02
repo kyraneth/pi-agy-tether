@@ -4,6 +4,18 @@ Use your Google Antigravity subscription in [Pi](https://pi.dev) through Google'
 
 Pi owns the system prompt, tools, and conversation history. The tether starts `agy acp` using the [Agent Client Protocol](https://agentclientprotocol.com) to run the model. When the model asks to use a tool, the tether hands the call to Pi and returns the result to the same agy session.
 
+## Terms of service
+
+[Google Antigravity's Terms of Service](https://antigravity.google/terms/) (section 6) and [FAQ](https://antigravity.google/docs/faq/) permit running the unmodified harness through supported interfaces, but prohibit using it as a raw model proxy for an external agent loop or inference backend. Here's what this tether does:
+
+- Runs the unmodified `agy acp` and signs in only through agy's own login. The tether links to the user's login file from a private directory; agy reads the file, not the tether.
+- Uses one account without sharing or pooling subscriptions.
+- Uses an Antigravity custom agent to connect Pi's tools over MCP. Antigravity still offers its own resource and background-task tools to the model. A [documented hook](https://antigravity.google/docs/hooks/) blocks their execution without hiding them or intercepting Pi tools.
+- Moves Pi's “running inside Pi” line from the system instructions into the first user prompt because the gateway returns a 429 when the line is in the system instructions.
+- Reads token usage from agy's local conversation database, read-only, not through a network API.
+
+Google has not ruled on whether this design counts as supported customization or as a “raw model proxy.” Read the terms and decide for yourself whether to use the tether.
+
 ## Install
 
 You need Node.js 22 or newer, Pi 1.5.0 or newer, an Antigravity subscription, and the official `agy` executable on your `PATH`.
@@ -49,7 +61,7 @@ Set `PI_AGY_TETHER_NATIVE_SEARCH=1` to let agy use its own `search_web` alongsid
 - **Single-turn input limit.** agy 1.5.12 and 1.5.16 were both observed cutting off input after 192,000 bytes in one turn. The tether sends long conversation history and summaries across multiple turns. If one historical entry alone exceeds that limit, the tether refuses replay before inference and leaves the Pi journal intact. It never reruns the historical tool; use a provider that can restore the journal or curate a branch in Pi.
 - **Restarting Pi can lose cache reuse.** While Pi stays open, follow-up turns reuse the live ACP session. After a restart, Pi restores the conversation, but agy receives the earlier assistant and tool turns as labeled text rather than native messages. That is not a warm cache resume. See [restart behavior](docs/restart-cache.md).
 - **Tool results are not lossless.** agy adds timestamps and limits rendered single-text results to 10,240 bytes on the measured builds (1.5.12 and 1.5.16). The tether warns with byte counts on a known clip, or when a result can only be replayed as history text. Other results may have unverifiable delivery, which goes to the log, not the screen. Pi keeps the full result. `PI_AGY_TETHER_STRICT=1` refuses unverified result delivery instead, without retrying the tool.
-- **The effective tool catalog is not verifiable via ACP.** In one full-catalog measurement on agy 1.5.16, 54 of 60 Pi declarations reached the model. agy can also rewrite schemas or still offer native declarations. The tether cannot identify individual dropped declarations from this ACP build. The recipe requests suppression of known native tools; unless you enable native search, Pi authorizes only exactly bound, declared Pi calls. `PI_AGY_TETHER_STRICT=1` refuses an unverifiable catalog before inference.
+- **The effective tool catalog is not verifiable via ACP.** In one full-catalog measurement on agy 1.5.16, 54 of 60 Pi declarations reached the model. agy can also rewrite schemas or still offer native declarations. The tether cannot identify individual dropped declarations from this ACP build. The private hook blocks Antigravity's resource and task tools; Pi authorizes only exactly bound, declared Pi calls. `PI_AGY_TETHER_STRICT=1` refuses an unverifiable catalog before inference.
 - **Explicit generation controls.** ACP does not carry Pi's `temperature`, `maxTokens`, or `toolChoice`. When the request actually sets any of these, the tether warns once per Pi session and names only the ignored controls that were sent. `PI_AGY_TETHER_STRICT=1` refuses before inference.
 - **Gateway system-instruction workaround.** When Pi's “running inside Pi” line or `<docs>` section matches the workaround, the tether moves the affected text into the first user prompt (without the docs delimiters). `PI_AGY_TETHER_STRICT=1` refuses instead of changing their role.
 - **Usage and cost.** Pi displays Antigravity’s reported token use when it can attribute it to an assistant message. If it cannot, usage and cost are unavailable, not zero. Cost is an API-price equivalent, not a subscription charge.

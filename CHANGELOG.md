@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.7
+
+- Use only documented ACP session fields and explain how the tether uses Antigravity under its terms of service.
+- Block Antigravity’s task management and resource listing and reading tools with a documented hook in the tether’s private configuration. Pi continues to manage its own tools.
+
 ## 0.1.6
 
 - Sign in to Google from Pi with `/agy-login`. The official Antigravity CLI shows the Google link and saves the login. Escape cancels the flow, and Pi checks the offered models after sign-in.

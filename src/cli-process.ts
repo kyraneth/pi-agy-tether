@@ -344,9 +344,6 @@ export class CliProcess {
       const opened = await client.request("session/new", {
         cwd,
         mcpServers: server ? [server] : [],
-        // Request suppression; ACP does not attest to the generated catalog.
-        disableBuiltInTools: true,
-        disable_built_in_tools: true,
       }).finally(() => checkFallback(logFile, proofPath));
       const sessionId = String(opened?.sessionId ?? "");
       if (!sessionId) throw new Error("agy session/new returned no sessionId");

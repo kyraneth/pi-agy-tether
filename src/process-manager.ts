@@ -19,6 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 import { APP_DATA_NAME, appDataDir, geminiDir, sessionDir } from "./data-dir.js";
 
@@ -111,7 +112,34 @@ export function preparePrivateConfig(): string {
       mode: 0o600,
     });
   }
+  installCoreToolHook();
   return settingsPath;
+}
+
+function installCoreToolHook(): void {
+  // Antigravity CLI loads global hooks from config/hooks.json, not settings.json.
+  // https://antigravity.google/docs/hooks/
+  const dir = join(geminiDir(), "config");
+  const settings = join(dir, "hooks.json");
+  const script = fileURLToPath(new URL("./deny-core-tool.cjs", import.meta.url));
+  const quote = (arg: string) => process.platform === "win32"
+    ? `"${arg}"`
+    : `'${arg.replaceAll("'", "'\\''")}'`;
+  const config = `${JSON.stringify({
+    "block-core-tools": {
+      PreToolUse: [{
+        matcher: "^(manage_task|list_resources|read_resource)$",
+        hooks: [{ type: "command", command: `${quote(process.execPath)} ${quote(script)}` }],
+      }],
+    },
+  }, null, 2)}\n`;
+  try {
+    if (readFileSync(settings, "utf8") === config) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(settings, config, { mode: 0o600 });
 }
 
 export interface SpawnInput {

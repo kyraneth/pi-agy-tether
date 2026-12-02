@@ -38,6 +38,7 @@ let cwd: string;
 let version: string;
 let outcome: "ok" | "mismatch" | "fallback-on-open" | "fallback-on-prompt";
 let prompts: PromptBlock[][];
+let sessionNewParams: object[];
 let recipe: string;
 let live: CliProcess[];
 let onStage: (() => void) | undefined;
@@ -70,6 +71,7 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
     if (id === "permission") { permissions.push(result); return; }
     if (method === "initialize") frame({ id, result: { agentInfo: { version } } });
     else if (method === "session/new") {
+      sessionNewParams.push(params);
       if (outcome === "fallback-on-open") writeFileSync(input.logFile, fallbackLine);
       frame({ id, result: { sessionId: "fake", configOptions: configOptions() } });
     } else if (method === "session/prompt") {
@@ -152,6 +154,7 @@ beforeEach(() => {
   version = "1.5.12";
   outcome = "ok";
   prompts = [];
+  sessionNewParams = [];
   live = [];
   onStage = undefined;
   blockRealPrompt = false;
@@ -176,6 +179,11 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   setAgyCatalog(FALLBACK_FAMILIES);
   rmSync(cwd, { recursive: true, force: true });
+});
+
+it("opens a custom-agent session using only documented ACP parameters", async () => {
+  await open();
+  expect(sessionNewParams).toEqual([{ cwd: expect.any(String), mcpServers: [] }]);
 });
 
 describe("native image tool over ACP", () => {
@@ -531,7 +539,6 @@ describe("versioned agent proof over ACP", () => {
       const log = readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8");
       expect(log).toMatch(/cannot verify the exact Pi tool catalog/);
       expect(log).toMatch(/cannot verify an empty tool catalog/);
-      expect(recipe).toContain("disabledTools: [list_resources, read_resource, manage_task]");
     }
   });
 
