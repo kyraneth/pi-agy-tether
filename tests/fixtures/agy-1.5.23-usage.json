@@ -1,0 +1,403 @@
+{
+  "source": "agy 1.5.23 Hydrogen: measured DB protobuf field 9 scalar bytes; unrelated metadata removed; ACP occupancy and terminal counters unchanged.",
+  "cases": {
+    "zero": {
+      "baselineIndex": 1,
+      "steps": [
+        {
+          "idx": 3,
+          "metadataHex": "4a0710d20c18284824",
+          "counts": {
+            "input": 1618,
+            "output": 40,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 36,
+            "totalTokens": 1658
+          }
+        }
+      ],
+      "updates": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 1658,
+              "size": 1048576
+            }
+          }
+        }
+      ],
+      "terminal": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 1618,
+            "outputTokens": 40,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 36,
+            "totalTokens": 1658
+          }
+        },
+        "id": 5
+      }
+    },
+    "1": {
+      "baselineIndex": 3,
+      "steps": [
+        {
+          "idx": 5,
+          "metadataHex": "4a0710800e18704830",
+          "counts": {
+            "input": 1792,
+            "output": 112,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 48,
+            "totalTokens": 1904
+          }
+        },
+        {
+          "idx": 7,
+          "metadataHex": "4a0710d00f182f4825",
+          "counts": {
+            "input": 2000,
+            "output": 47,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 37,
+            "totalTokens": 2047
+          }
+        }
+      ],
+      "updates": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 1904,
+              "size": 1048576
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 2047,
+              "size": 1048576
+            }
+          }
+        }
+      ],
+      "terminal": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 3792,
+            "outputTokens": 159,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 85,
+            "totalTokens": 3951
+          }
+        },
+        "id": 7
+      }
+    },
+    "2": {
+      "baselineIndex": 7,
+      "steps": [
+        {
+          "idx": 9,
+          "metadataHex": "4a0710af1118714830",
+          "counts": {
+            "input": 2223,
+            "output": 113,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 48,
+            "totalTokens": 2336
+          }
+        },
+        {
+          "idx": 11,
+          "metadataHex": "4a0710a81318674826",
+          "counts": {
+            "input": 2472,
+            "output": 103,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 38,
+            "totalTokens": 2575
+          }
+        },
+        {
+          "idx": 13,
+          "metadataHex": "4a0710ef14184f483b",
+          "counts": {
+            "input": 2671,
+            "output": 79,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 59,
+            "totalTokens": 2750
+          }
+        }
+      ],
+      "updates": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 2336,
+              "size": 1048576
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 2575,
+              "size": 1048576
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 2750,
+              "size": 1048576
+            }
+          }
+        }
+      ],
+      "terminal": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 7366,
+            "outputTokens": 295,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 145,
+            "totalTokens": 7661
+          }
+        },
+        "id": 9
+      }
+    },
+    "3": {
+      "baselineIndex": 13,
+      "steps": [
+        {
+          "idx": 15,
+          "metadataHex": "4a0710ab1c18714830",
+          "counts": {
+            "input": 3627,
+            "output": 113,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 48,
+            "totalTokens": 3740
+          }
+        },
+        {
+          "idx": 17,
+          "metadataHex": "4a0a10fa11186d28ed06482c",
+          "counts": {
+            "input": 2298,
+            "output": 109,
+            "cacheWrite": 0,
+            "cacheRead": 877,
+            "reasoning": 44,
+            "totalTokens": 3284
+          }
+        },
+        {
+          "idx": 19,
+          "metadataHex": "4a0a10f611186d28e608482c",
+          "counts": {
+            "input": 2294,
+            "output": 109,
+            "cacheWrite": 0,
+            "cacheRead": 1126,
+            "reasoning": 44,
+            "totalTokens": 3529
+          }
+        },
+        {
+          "idx": 21,
+          "metadataHex": "4a0a10ce11185328db0a4835",
+          "counts": {
+            "input": 2254,
+            "output": 83,
+            "cacheWrite": 0,
+            "cacheRead": 1371,
+            "reasoning": 53,
+            "totalTokens": 3708
+          }
+        }
+      ],
+      "updates": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 3740,
+              "size": 1048576
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 3284,
+              "size": 1048576
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 3529,
+              "size": 1048576
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 3708,
+              "size": 1048576
+            }
+          }
+        }
+      ],
+      "terminal": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 10473,
+            "outputTokens": 414,
+            "cachedReadTokens": 3374,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 189,
+            "totalTokens": 14261
+          }
+        },
+        "id": 11
+      }
+    },
+    "search": {
+      "baselineIndex": 21,
+      "steps": [
+        {
+          "idx": 23,
+          "metadataHex": "4a0a10c311183228a80c4819",
+          "counts": {
+            "input": 2243,
+            "output": 50,
+            "cacheWrite": 0,
+            "cacheRead": 1576,
+            "reasoning": 25,
+            "totalTokens": 3869
+          }
+        },
+        {
+          "idx": 25,
+          "metadataHex": "4a0a10ba11185428fd1c481d",
+          "counts": {
+            "input": 2234,
+            "output": 84,
+            "cacheWrite": 0,
+            "cacheRead": 3709,
+            "reasoning": 29,
+            "totalTokens": 6027
+          }
+        }
+      ],
+      "updates": [
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 3869,
+              "size": 1048576
+            }
+          }
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "session/update",
+          "params": {
+            "sessionId": "recorded-session",
+            "update": {
+              "sessionUpdate": "usage_update",
+              "used": 6027,
+              "size": 1048576
+            }
+          }
+        }
+      ],
+      "terminal": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 4477,
+            "outputTokens": 134,
+            "cachedReadTokens": 5285,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 54,
+            "totalTokens": 9896
+          }
+        },
+        "id": 13
+      }
+    }
+  }
+}

@@ -52,7 +52,7 @@ else
 fi
 name=$(tar -xOzf "$archive" package/package.json |
   node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).name')
-node -p 'JSON.stringify({packages: [`npm:${process.argv[1]}`]})' "$name" > "$smoke_dir/agent/settings.json"
+node -p 'JSON.stringify({packages: [`npm:${process.argv[1]}`], retry: {enabled: true}})' "$name" > "$smoke_dir/agent/settings.json"
 
 cd "$smoke_dir/cwd"
 printf 'Pi workspace sentinel\n' > workspace.txt
@@ -80,12 +80,17 @@ turn() {
   local label=$1 image=$2 native_search=$3 strict=${4:-0}
   mkdir -p "$smoke_dir/$label"
   local status=0
-  "${clean[@]}" "SMOKE_TOOLS=$smoke_dir/$label/registered.json" "PI_AGY_TETHER_DUMP=$smoke_dir/$label" \
+  local -a scenario=()
+  if [[ $label == quota ]]; then
+    scenario+=("SMOKE_QUOTA_FIXTURE=${fixture%/*}/agy-quota-notice.json" "SMOKE_QUOTA_PROMPTS=$smoke_dir/$label/prompts")
+  fi
+  if [[ $label == denied* ]]; then scenario+=("SMOKE_DENIED=${label#denied-}"); fi
+  "${clean[@]}" "${scenario[@]}" "SMOKE_TOOLS=$smoke_dir/$label/registered.json" "PI_AGY_TETHER_DUMP=$smoke_dir/$label" \
     "PI_AGY_TETHER_IMAGE_TOOL=$image" "PI_AGY_TETHER_NATIVE_SEARCH=$native_search" "PI_AGY_TETHER_STRICT=$strict" \
     "$pi" -ns -np -nc --no-mcp --no-session -e "$smoke_dir/probe.ts" \
     --model "$name/gemini-4-hydrogen" --mode json 'Installed layout smoke.' \
     </dev/null > "$smoke_dir/$label/events.jsonl" 2> "$smoke_dir/$label/stderr" || status=$?
-  if [[ $strict == 0 && $status != 0 ]]; then
+  if [[ $strict == 0 && $label != quota && $label != denied* && $status != 0 ]]; then
     tee < "$smoke_dir/$label/stderr" >&2
     return "$status"
   fi
@@ -95,7 +100,13 @@ turn off 0 0
 turn image 1 0
 turn search 0 1
 turn strict 0 1 1
-node - "$smoke_dir" <<'EOF'
+turn quota 0 0
+turn denied-empty 0 0
+# The transport log is best effort: make it unwritable, the disclosure must not depend on it.
+rm -rf "$smoke_dir/data/pi-agy-tether/transport.log"; mkdir -p "$smoke_dir/data/pi-agy-tether/transport.log"
+turn denied-mixed 0 0
+turn denied-rpc 0 0
+node - "$smoke_dir" "${fixture%/*}/agy-quota-notice.json" <<'EOF'
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const base = process.argv[2];
@@ -122,5 +133,44 @@ assert.equal(custom('search', 'native-search-notice').length, 1);
 assert.doesNotMatch(read('search', 'events.jsonl'), /must not leak/);
 assert(entries('strict').some(e => e.type === 'message_end' && e.message?.stopReason === 'error' && /strict.*native search/i.test(e.message.errorMessage)));
 assert(!require('node:fs').existsSync(`${base}/strict/agent.md`));
-console.log('Installed provider, private ACP workspace, image/search opt-ins and strict refusal verified.');
+const quota = JSON.parse(readFileSync(process.argv[3], 'utf8'));
+const quotaEvents = entries('quota');
+const quotaReplies = quotaEvents.filter(e => e.type === 'message_end' && e.message?.role === 'assistant');
+assert.equal(quotaReplies.length, 1);
+const [{ message: failed }] = quotaReplies;
+assert.equal(failed.stopReason, 'error');
+assert.equal(failed.rawStopReason, quota.rawStopReason);
+assert.equal(failed.errorMessage, `agy [quota-exhausted]: ${quota.text.trim().slice(2)}`);
+assert.deepEqual(failed.content, []);
+assert.equal(failed.usage.availability, 'unavailable');
+assert.equal(failed.usage.totalTokens, 0);
+assert.deepEqual(failed.diagnostics.find(d => d.type === 'quota-exhausted')?.details, { resetIn: quota.resetIn, retryable: false });
+assert.equal(read('quota', 'prompts'), 'prompt\n');
+// Every refused tool call is on the Pi message itself, names only, whatever way the turn ends.
+const deniedReply = arm => {
+  const replies = entries(arm).filter(e => e.type === 'message_end' && e.message?.role === 'assistant');
+  assert.equal(replies.length, 1, arm);
+  assert.deepEqual(replies[0].message.diagnostics?.find(d => d.type === 'tool-denied')?.details, { calls: ['call_mcp_tool pi/not_a_pi_tool'] }, arm);
+  assert.doesNotMatch(read(arm, 'events.jsonl'), /must-not-leak/, arm);
+  return replies[0].message;
+};
+const empty = deniedReply('denied-empty');
+assert.equal(empty.stopReason, 'error');
+assert.match(empty.errorMessage, /agy asked to run call_mcp_tool pi\/not_a_pi_tool, which Pi had not authorized for this session; this call was denied/);
+// The usage agy reported for the episode is kept, not zeroed, on the error and on the mixed reply.
+for (const [arm, message] of [['denied-empty', empty]]) {
+  assert.equal(message.usage.availability, 'reported', arm);
+  assert.equal(message.usage.totalTokens, 940, arm);
+}
+const mixed = deniedReply('denied-mixed');
+assert.equal(mixed.stopReason, 'stop');
+assert(mixed.content.some(x => x.text === 'I will check.'));
+assert.equal(mixed.usage.availability, 'reported');
+assert.equal(mixed.usage.totalTokens, 940);
+const rpc = deniedReply('denied-rpc');
+assert.equal(rpc.stopReason, 'error');
+assert.match(rpc.errorMessage, /fixture prompt failure/);
+// A failed prompt call carries no counts: unavailable, never invented.
+assert.equal(rpc.usage.availability, 'unavailable');
+console.log('Installed provider, private ACP workspace, image/search opt-ins, strict refusal, non-retrying quota error and tool denials disclosed on the Pi message (empty, mixed, failed prompt; log unwritable) verified.');
 EOF

@@ -1,11 +1,13 @@
 import { replayPiMessages, type PromptBlock } from "./pi-context.js";
 
-// agy 1.5.12 and 1.5.16 both truncated assembled input after 192,000 bytes.
+// agy 1.5.12, 1.5.16, 1.5.23, and 1.5.24 truncated assembled input after 192,000 bytes.
 const OBSERVED_VERSION = "1.5.12";
 const OBSERVED_BYTES = 192_000;
 export const KNOWN_TURN_INPUT_LIMITS: ReadonlyMap<string, number | null> = new Map([
   [OBSERVED_VERSION, OBSERVED_BYTES],
   ["1.5.16", 192_000],
+  ["1.5.23", 192_000],
+  ["1.5.24", 192_000],
 ]);
 
 export function turnInputLimitFor(version: string, limits = KNOWN_TURN_INPUT_LIMITS) {

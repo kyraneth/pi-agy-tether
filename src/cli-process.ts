@@ -30,7 +30,7 @@ import {
   writeAgentRecipe,
   type NativeTool,
 } from "./agent-recipe.js";
-import { agentProofPath, appDataDir, privateWorkspace, sessionDir } from "./data-dir.js";
+import { agentProofPath, appDataDir, geminiDir, privateWorkspace, sessionDir } from "./data-dir.js";
 import {
   MCP_SERVER_NAME,
   removeSessionFiles,
@@ -45,9 +45,8 @@ import {
   type HandoffInvocation,
   type HandoffResult,
 } from "./handoff-broker.js";
-import { linkHostLogin } from "./login.js";
 import { assertImageSupport } from "./cli-catalog.js";
-import { PromptUsage } from "./prompt-usage.js";
+import { PromptUsage, type HandoffWitness, type RecordUsageObservation } from "./prompt-usage.js";
 import { watchAgyMemory } from "./agy-memory.js";
 import { acpUsage } from "./event-bridge.js";
 import { rememberOfferedFamilies } from "./model-discovery.js";
@@ -56,6 +55,7 @@ import {
   captureStderr,
   forceKillProcess,
   preparePrivateConfig,
+  writeWorkspaceHooks,
   registerProcess,
   spawnAgy,
   stopProcess,
@@ -69,6 +69,27 @@ import {
 import type { PromptBlock } from "./pi-context.js";
 import { watchNativeSearch, type NativeSearchSurface } from "./native-search.js";
 import { assertHistoricalReplayFits, assertWithinTurnLimit, planTurns, type TurnAssembly } from "./turn-budget.js";
+import { inspectVendorPrompt, VendorPromptFailure } from "./vendor-notices.js";
+import { errorCode, logTransportFact } from "./degradations.js";
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(v => (v === undefined ? "null" : canonicalJson(v))).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+/** agy injects a synthetic `toolSummary` into ACP args and strips it before MCP `tools/call`. */
+export function acpArgsMatch(acpArgs: unknown, piArgs: Record<string, unknown>): boolean {
+  const raw = acpArgs && typeof acpArgs === "object" && !Array.isArray(acpArgs)
+    ? (acpArgs as Record<string, unknown>) : {};
+  const filtered = Object.prototype.hasOwnProperty.call(piArgs, "toolSummary")
+    ? raw
+    : Object.fromEntries(Object.entries(raw).filter(([k]) => k !== "toolSummary"));
+  return canonicalJson(filtered) === canonicalJson(piArgs);
+}
 
 function modelLabel(options: readonly ConfigOption[] | undefined): string {
   const label = (id: string) => {
@@ -125,6 +146,8 @@ export interface OpenInput {
   preflightProblem?: (text: string) => string | undefined;
   /** An event that occurred between Pi provider episodes, not a session notice. */
   onProcessEvent?: (message: string) => void;
+  /** agy created this conversation for the Pi session (ids only, never content). */
+  onConversation?: (conversationId: string, agentVersion: string) => void;
 }
 
 const lifecycle = createLifecycleRevision();
@@ -144,6 +167,55 @@ function checkFallback(logFile: string, proofPath: string | undefined): void {
     }
   }
   throw new Error(problem);
+}
+
+/**
+ * agy answers `session/new` with JSON-RPC -32000 "Authentication required" when
+ * its home has no usable login. Name the remedy; the tether never repairs it.
+ */
+export function signInRequired(error: unknown): Error | undefined {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!/\(code -32000\)$/.test(message) || !/authenticat|sign[ -]?in|log[ -]?in/i.test(message)) return;
+  return new Error(
+    `agy is not signed in for Pi (${message}). Run /agy-login in Pi to sign the tether's own agy home (${geminiDir()}) in with Google.`,
+    { cause: error },
+  );
+}
+
+/**
+ * The declared Pi tool an agy permission request asks to run, and its Pi
+ * arguments. agy names an eagerly registered MCP tool `mcp_<server>_<tool>`;
+ * agy 1.5.30 instead routes Pi tools through its generic `call_mcp_tool`, with
+ * the server, tool and Pi arguments in the call's input. Both bind to the `pi`
+ * server and a tool Pi declared for this session, nothing else.
+ */
+export function piToolRequest(
+  toolCall: any,
+  tools: readonly { name: string }[],
+): { tool: { name: string }; args: unknown } | undefined {
+  const name = toolCall?.name;
+  if (typeof name !== "string") return undefined;
+  const direct = tools.find(tool => name === `mcp_${MCP_SERVER_NAME}_${tool.name}`);
+  if (direct) return { tool: direct, args: toolCall.args ?? toolCall.rawInput ?? {} };
+  if (name !== "call_mcp_tool") return undefined;
+  const input = toolCall.rawInput ?? toolCall.args;
+  if (!input || typeof input !== "object" || input.ServerName !== MCP_SERVER_NAME) return undefined;
+  const tool = tools.find(candidate => candidate.name === input.ToolName);
+  // Pi tool arguments are a JSON object (the handoff broker's contract); a
+  // no-argument call may omit them.
+  const args = input.Arguments === undefined ? {} : input.Arguments;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+  return tool ? { tool, args } : undefined;
+}
+
+/** A refused call's tool identity for disclosure: names only, never arguments. */
+export function deniedCallLabel(toolCall: any): string {
+  const name = typeof toolCall?.name === "string" ? toolCall.name : "unnamed tool";
+  const input = toolCall?.rawInput ?? toolCall?.args;
+  return name === "call_mcp_tool" && input && typeof input === "object"
+    && typeof input.ServerName === "string" && typeof input.ToolName === "string"
+    ? `call_mcp_tool ${input.ServerName}/${input.ToolName}`
+    : name;
 }
 
 export class CliProcess {
@@ -172,6 +244,8 @@ export class CliProcess {
   private buffered: any[] = [];
   private handoffs: HandoffInvocation[] = [];
   private pending = new Map<string, HandoffInvocation>();
+  private activeAcpCalls = new Map<string, { toolCallId: string; mcpName: string; piName: string; args: unknown }>();
+  private handoffWitnesses = new Map<string, HandoffWitness>();
   private retiredReasons: string[] = [];
   private readonly getStderr: () => string;
   readonly describeKill: (signal: NodeJS.Signals) => string;
@@ -222,11 +296,12 @@ export class CliProcess {
       recipe?.dispose();
       removeSessionFiles(sessionKey);
     };
-    const { toolsPath, server, verifyLogin, ownedRecipe } = await (async () => {
+    const { toolsPath, server, ownedRecipe, cwd } = await (async () => {
       try {
         input.signal?.throwIfAborted();
         preparePrivateConfig();
-        const verifyLogin = await linkHostLogin();
+        const cwd = input.imageWorkspace ?? privateWorkspace(sessionKey);
+        writeWorkspaceHooks(cwd);
         input.signal?.throwIfAborted();
         const toolsPath = writeToolSchema(sessionKey, input.tools);
         const server = input.tools.length ? sessionMcpServer({
@@ -236,7 +311,7 @@ export class CliProcess {
           secretPath: handoffSecretFile(),
         }) : undefined;
         const ownedRecipe = recipe = writeAgentRecipe({
-          sessionKey, marker, systemPrompt: input.systemPrompt, mcpServer: server,
+          sessionKey, workspace: cwd, marker, systemPrompt: input.systemPrompt, mcpServer: server,
           mcpToolNames: input.tools.map(({ name }) => name), nativeTool: input.nativeTool,
         });
         if (process.env.PI_AGY_TETHER_DUMP) {
@@ -247,17 +322,15 @@ export class CliProcess {
             /* diagnostic only */
           }
         }
-        return { toolsPath, server, verifyLogin, ownedRecipe };
+        return { toolsPath, server, ownedRecipe, cwd };
       } catch (error) {
         cleanup();
         throw error;
       }
     })();
     let proc: ChildProcess;
-    let cwd: string;
     try {
       input.signal?.throwIfAborted();
-      cwd = input.imageWorkspace ?? privateWorkspace(sessionKey);
       proc = spawnAgy({
         cwd, sessionId: sessionKey, logFile, signal: input.signal,
         agentName: ownedRecipe.name,
@@ -323,6 +396,10 @@ export class CliProcess {
     const disposeOnFailure = async (error: unknown): Promise<never> => {
       client.dispose();
       await stopProcess(proc);
+      if (!guardMessage && error instanceof VendorPromptFailure) {
+        recordStatus({ lastRetirement: [error.retirement] });
+        throw error;
+      }
       const detail = guardMessage ?? (error instanceof Error ? error.message : String(error));
       const stderr = getStderr();
       throw new Error(stderr ? `${detail}: ${stderr}` : detail);
@@ -341,13 +418,30 @@ export class CliProcess {
       const key = proofKey(agentVersion, input.modelId, input.nativeTool);
       const proofPath = key ? agentProofPath(key) : undefined;
 
+      // agy creates a conversation in the shared home as soon as session/new
+      // succeeds: record its owner (ids only) before any later check can fail
+      // the open. A failed record never aborts setup.
+      const conversationOpened = (opened: any) => {
+        const id = String(opened?.sessionId ?? "");
+        if (!id) return opened;
+        cancelTarget = id;
+        try {
+          input.onConversation?.(id, agentVersion);
+        } catch (error) {
+          logTransportFact(`Pi's journal did not record which agy conversation serves this Pi session (error code ${errorCode(error)}); it stays in the tether home as unmapped.`, { repeat: true });
+        }
+        return opened;
+      };
       const opened = await client.request("session/new", {
         cwd,
         mcpServers: server ? [server] : [],
+      }).then(conversationOpened, (error: unknown) => {
+        const signIn = signInRequired(error);
+        if (signIn) recordStatus({ signedIn: false });
+        throw signIn ?? error;
       }).finally(() => checkFallback(logFile, proofPath));
       const sessionId = String(opened?.sessionId ?? "");
       if (!sessionId) throw new Error("agy session/new returned no sessionId");
-      cancelTarget = sessionId;
       const offeredModels = (opened?.models?.availableModels ?? [])
         .map((m: any) => m?.modelId)
         .filter((id: unknown): id is string => typeof id === "string" && id.length > 0);
@@ -375,8 +469,12 @@ export class CliProcess {
             assemblyFor(path, lastPromptLabel, label), agentVersion, input.modelId);
           lastPromptLabel = label;
           checkFallback(logFile, proofPath);
-          const problem = preflightProblem(preflightText) ?? markerProblem(preflightText, marker);
+          const problem = preflightProblem(preflightText);
           if (problem) throw new Error(problem);
+          const captured = inspectVendorPrompt(agentVersion, preflightText, preflight);
+          if (captured.failure) throw captured.failure;
+          const mismatch = markerProblem(captured.text, marker);
+          if (mismatch) throw new Error(mismatch);
           if (preflight?.stopReason === "cancelled")
             throw new Error("agy cancelled the agent marker turn");
           if (proofPath) {
@@ -399,8 +497,6 @@ export class CliProcess {
         if (applied.effort !== desired.effort) applied = await verifyPromptConfig(set, desired);
       }
 
-      // Check the linked credential by metadata only before exposing the session.
-      if (verifyLogin) await verifyLogin();
       input.signal?.throwIfAborted();
       if (proc.signalCode) throw new Error(memory.describeKill(proc.signalCode));
       if (proc.exitCode !== null) throw new Error("agy exited during session setup");
@@ -424,7 +520,10 @@ export class CliProcess {
         agentProof: verify ? "marker" : "cached",
         offeredModels,
         configured: { model: input.modelId, effort: applied.effort ?? "unset" },
-        loginLinked: true,
+        signedIn: true,
+        ...(typeof opened?._meta?.antigravity?.tier?.name === "string"
+          ? { plan: opened._meta.antigravity.tier.name }
+          : {}),
       });
 
       proc.once("exit", (code, signal) => instance?.handleExit(code, signal));
@@ -474,9 +573,10 @@ export class CliProcess {
   private handleExit(code: number | null, signal: NodeJS.Signals | null = null): void {
     this.exitCode = code;
     this.exitSignal = signal;
-    live.delete(this);
     unregisterHandoffTarget(this.sessionKey);
-    if (this.retired) return;
+    if (this.retired) return; // retire() checkpoints after observing exit.
+    live.delete(this);
+    this.finalizeUsageEvidence();
     for (const [, call] of this.pending)
       call.respond({
         content: [{ type: "text", text: "agy exited before Pi answered this tool call" }],
@@ -494,12 +594,43 @@ export class CliProcess {
    */
   decidePermission(params: any): { outcome: "allowed" | "denied" } {
     const name = params?.toolCall?.name;
+    const request = piToolRequest(params?.toolCall, this.input.tools);
+    const piTool = request?.tool;
     const allowed = !this.retired && !this.stagedCapture && this.promptInFlight &&
       params?.sessionId === this.sessionId &&
       ((this.input.nativeTool !== undefined && name === this.input.nativeTool &&
         this.input.allowNativeArgs?.(params.toolCall) === true) ||
-        this.input.tools.some(tool => name === `mcp_${MCP_SERVER_NAME}_${tool.name}`));
+        piTool !== undefined);
+    if (!allowed && !this.retired) {
+      // Disclose, never swallow: the episode must not end as a clean stop
+      // with the model's only action silently refused. Only this session's
+      // real prompt is charged; staged history prompts deny by design.
+      if (params?.sessionId === this.sessionId && this.promptInFlight && !this.stagedCapture)
+        (this.deniedCalls ??= []).push(deniedCallLabel(params?.toolCall));
+      else if (params?.sessionId !== this.sessionId)
+        logTransportFact(`agy asked to run ${deniedCallLabel(params?.toolCall)} for an ACP session this Pi turn does not own; it was denied.`, { repeat: true });
+    }
+    if (allowed && piTool) {
+      const toolCallId = params?.toolCall?.toolCallId;
+      if (typeof toolCallId === "string" && toolCallId.length > 0) {
+        this.activeAcpCalls?.set(toolCallId, {
+          toolCallId,
+          mcpName: name,
+          piName: piTool.name,
+          args: request!.args,
+        });
+      }
+    }
     return { outcome: allowed ? "allowed" : "denied" };
+  }
+
+  /** Tool calls refused since the last call; names only, never arguments. */
+  deniedCalls?: string[];
+
+  takeDeniedCalls(): string[] {
+    const calls = this.deniedCalls ?? [];
+    this.deniedCalls = undefined;
+    return calls;
   }
 
   attach(sink: EpisodeSink): void {
@@ -530,6 +661,13 @@ export class CliProcess {
       }
       return;
     }
+    if (
+      update?.sessionUpdate === "tool_call_update" &&
+      (update.status === "completed" || update.status === "failed" || update.status === "cancelled") &&
+      typeof update.toolCallId === "string"
+    ) {
+      this.activeAcpCalls.delete(update.toolCallId);
+    }
     if (this.sink) this.sink.onUpdate(update);
     else this.buffered.push({ type: "update", update });
   }
@@ -548,6 +686,19 @@ export class CliProcess {
       return;
     }
     this.pending.set(invocation.piCallId, invocation);
+    const matches = [...this.activeAcpCalls.values()].filter(
+      entry => entry.piName === invocation.name && acpArgsMatch(entry.args, invocation.arguments),
+    );
+    if (matches.length === 1) {
+      const match = matches[0]!;
+      this.activeAcpCalls.delete(match.toolCallId);
+      this.handoffWitnesses.set(invocation.piCallId, { toolCallId: match.toolCallId, toolName: match.mcpName });
+    } else {
+      this.handoffWitnesses.set(invocation.piCallId, {
+        toolCallId: undefined,
+        toolName: `mcp_${MCP_SERVER_NAME}_${invocation.name}`,
+      });
+    }
     if (this.sink) this.sink.onHandoffCall(invocation);
     else this.handoffs.push(invocation);
   }
@@ -602,6 +753,7 @@ export class CliProcess {
     signal?.throwIfAborted();
     if (this.sink || this.promptInFlight || this.stagedCapture)
       throw new Error("agy must be idle before staging context");
+    this.finalizeUsageEvidence();
     let fail!: (message: string) => void;
     const failed = new Promise<never>((_, reject) => { fail = message => reject(new Error(message)); });
     const abort = () => { this.cancel(); fail("Request aborted"); };
@@ -610,6 +762,8 @@ export class CliProcess {
     try {
       const result = await Promise.race([failed, this.startPrompt(blocks)]);
       signal?.throwIfAborted();
+      const { failure } = inspectVendorPrompt(this.agentVersion, this.stagedCapture.text, result);
+      if (failure) throw failure;
       if (result.stopReason !== "end_turn")
         throw new Error(`agy did not finish the staged context turn (${result.stopReason ?? "missing stop reason"})`);
     } finally {
@@ -621,21 +775,42 @@ export class CliProcess {
   }
 
   private promptUsage?: PromptUsage;
+  private readonly observedUsageRows = new Map<number, string>();
 
-  handoffUsage(contextTokens?: number) {
-    return this.promptUsage?.handoff(contextTokens) ?? acpUsage(undefined);
+  finalizeUsageEvidence(): void {
+    const usage = this.promptUsage;
+    this.promptUsage = undefined;
+    // One process's checkpoint fault must not skip cleanup or other checkpoints.
+    try {
+      usage?.retired();
+    } catch (error) {
+      logTransportFact(`agy step usage could not be checkpointed (error code ${errorCode(error)}); those steps stay unrecorded.`, { repeat: true });
+    }
+  }
+
+  handoffUsage(contextTokens?: number, piCallId?: string) {
+    const witness: HandoffWitness = piCallId !== undefined
+      ? (this.handoffWitnesses.get(piCallId) ?? { toolCallId: undefined })
+      : { toolCallId: undefined };
+    if (piCallId !== undefined) this.handoffWitnesses.delete(piCallId);
+    return this.promptUsage?.handoff(contextTokens, witness) ?? acpUsage(undefined);
   }
 
   terminalUsage(usage: AcpPromptResult["usage"], contextTokens?: number) {
     const counts = this.promptUsage?.terminal(usage, contextTokens) ?? acpUsage(usage);
-    this.promptUsage = undefined;
+    this.activeAcpCalls.clear();
+    this.handoffWitnesses.clear();
     return counts;
   }
 
   /** Send the final prompt; results and updates route to the attached episode. */
-  sendPrompt(blocks: PromptBlock[]): void {
+  sendPrompt(blocks: PromptBlock[], record?: RecordUsageObservation): void {
+    this.finalizeUsageEvidence();
     // Baseline after marker and staging: never charge their steps to Pi turns.
-    this.promptUsage = PromptUsage.begin(this.appDataDirPath, this.sessionId, this.agentVersion);
+    this.activeAcpCalls.clear();
+    this.handoffWitnesses.clear();
+    this.deniedCalls = undefined;
+    this.promptUsage = PromptUsage.begin(this.appDataDirPath, this.sessionId, this.agentVersion, record, this.observedUsageRows);
     void this.startPrompt(blocks)
       .then((result) => {
         if (this.retired) return;
@@ -664,7 +839,6 @@ export class CliProcess {
     this.retired = true;
     this.retiredReasons = reasons;
     recordStatus({ lastRetirement: reasons });
-    live.delete(this);
     unregisterHandoffTarget(this.sessionKey);
     for (const [, call] of this.pending)
       call.respond({
@@ -678,8 +852,14 @@ export class CliProcess {
       });
     this.pending.clear();
     this.client.dispose("agy tether session retired");
-    if (this.exitCode === null && this.exitSignal === null)
-      this.retirement = stopProcess(this.proc);
+    this.retirement = (async () => {
+      try {
+        if (this.exitCode === null && this.exitSignal === null) await stopProcess(this.proc);
+      } finally {
+        live.delete(this);
+        this.finalizeUsageEvidence();
+      }
+    })();
     return this.retirement;
   }
 
@@ -709,6 +889,11 @@ export function takeParkedCliProcess(
   if (!entry) return undefined;
   parked.delete(piSessionId);
   return entry.cli;
+}
+
+/** Synchronous last observation before the process exit hook deletes runtime storage. */
+export function checkpointLiveUsage(): void {
+  for (const cli of live) cli.finalizeUsageEvidence();
 }
 
 export async function retireAllCliProcesses(reason: string): Promise<void> {

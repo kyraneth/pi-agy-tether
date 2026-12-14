@@ -6,23 +6,23 @@
  * `Agent "..." not found, falling back to default`. The
  * tether therefore does three things for every ACP session it opens:
  *
- *   1. writes an explicit-only recipe into the private Gemini home;
+ *   1. writes an explicit-only recipe into the session's private workspace;
  *   2. asks the loaded agent to echo a per-session marker and refuses when the
  *      exact marker does not come back;
  *   3. refuses when the agy log reports the fallback.
  *
  * The recipe declares Pi's MCP surface and zero or one permitted native
  * tool. Antigravity's always-offered task and resource tools are blocked by
- * the private pre-tool hook (see process-manager.ts).
+ * the session's workspace pre-tool hook (see process-manager.ts).
  */
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { geminiDir } from "./data-dir.js";
 
 // Bump when agent discovery, format or binding instructions change.
-const RECIPE_FORMAT = 5;
+// 6: recipes moved from the agy home to the session workspace (.agents/agents).
+const RECIPE_FORMAT = 6;
 
 /** Private pass filename for the version reported by this binary's handshake. */
 export type NativeTool = "generate_image" | "search_web";
@@ -111,6 +111,8 @@ export interface McpServerEntry {
 
 export interface RecipeInput {
   sessionKey: string;
+  /** The private workspace agy starts in; the recipe lives in its `.agents/agents/`. */
+  workspace: string;
   marker: string;
   /** Pi's own system prompt; replaces the vendor agent instructions. */
   systemPrompt: string;
@@ -130,8 +132,13 @@ export interface WrittenRecipe {
   preface: string[];
 }
 
-export function recipePath(name: string): string {
-  return join(geminiDir(), "config", "agents", name, "agent.md");
+/**
+ * agy discovers custom agents in the workspace's `.agents/agents/<name>/`
+ * (https://antigravity.google/docs/agents/), so each session's recipe stays in
+ * its own private workspace and never accumulates in the shared agy home.
+ */
+export function recipePath(workspace: string, name: string): string {
+  return join(workspace, ".agents", "agents", name, "agent.md");
 }
 
 /**
@@ -141,7 +148,7 @@ export function recipePath(name: string): string {
 export function writeAgentRecipe(input: RecipeInput): WrittenRecipe {
   const { systemPrompt, preface } = splitRefusedPrompt(input.systemPrompt);
   const name = `pi-session-${input.sessionKey}`;
-  const path = recipePath(name);
+  const path = recipePath(input.workspace, name);
   const server = input.mcpServer;
   const env = Object.entries(server?.env ?? {});
   const lines = [
@@ -152,8 +159,9 @@ export function writeAgentRecipe(input: RecipeInput): WrittenRecipe {
     "subagent: false",
     // Removing this increased Hydrogen's marker-turn input on agy 1.5.12.
     "excludeDefaultComponents: true",
-    // Do not disable inherited customizations: doing so skips the private
-    // pre-tool hook. The private home contains no user customizations.
+    // Do not disable inherited customizations: doing so skips the workspace
+    // pre-tool hook. Neither the agy home nor the private workspace contains
+    // user customizations.
     `tools: [${input.nativeTool ?? ""}]`,
     "skills: []",
     "plugins: []",

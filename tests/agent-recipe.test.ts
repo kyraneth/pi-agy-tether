@@ -19,9 +19,11 @@ const mcpServer = {
   args: ["/pkg/mcp-schema-server.cjs", "/t/tools.json", "/t/handoff.sock", "sess-1", "/t/handoff.secret"],
 };
 
-function write(systemPrompt: string, marker = newMarker()) {
-  const recipe = writeAgentRecipe({ sessionKey: randomUUID(), marker, systemPrompt, mcpServer });
-  return { ...recipe, marker, text: readFileSync(recipe.path, "utf8") };
+const workspace = () => mkdtempSync(join(tmpdir(), "pat-recipe-ws-"));
+
+function write(systemPrompt: string, marker = newMarker(), dir = workspace()) {
+  const recipe = writeAgentRecipe({ sessionKey: randomUUID(), workspace: dir, marker, systemPrompt, mcpServer });
+  return { ...recipe, marker, dir, text: readFileSync(recipe.path, "utf8") };
 }
 
 describe("splitRefusedPrompt", () => {
@@ -82,8 +84,9 @@ describe("splitRefusedPrompt", () => {
 
 describe("writeAgentRecipe", () => {
   it("writes the explicit-only recipe with a mapping env", () => {
-    const { name, path, marker, text } = write("You are a coding assistant running inside pi.");
-    expect(path).toBe(recipePath(name));
+    const { name, path, marker, dir, text } = write("You are a coding assistant running inside pi.");
+    expect(path).toBe(recipePath(dir, name));
+    expect(path).toBe(join(dir, ".agents", "agents", name, "agent.md"));
     expect(text).toContain(`name: ${name}`);
     expect(text).toContain("excludeDefaultComponents: true");
     expect(text).not.toMatch(/^(disabledTools|inheritMcp|inheritCustomizations|agents):/m);
@@ -92,7 +95,7 @@ describe("writeAgentRecipe", () => {
   });
 
   it("offers neither native tools nor an MCP server for a tool-less request", () => {
-    const recipe = writeAgentRecipe({ sessionKey: randomUUID(), marker: newMarker(), systemPrompt: "Summarize." });
+    const recipe = writeAgentRecipe({ sessionKey: randomUUID(), workspace: workspace(), marker: newMarker(), systemPrompt: "Summarize." });
     const text = readFileSync(recipe.path, "utf8");
     expect(text).toContain("tools: []");
     expect(text).toContain("mcpServers: []");
@@ -101,7 +104,7 @@ describe("writeAgentRecipe", () => {
 
   it("declares only native generate_image for a private image turn", () => {
     const recipe = writeAgentRecipe({
-      sessionKey: randomUUID(), marker: newMarker(), systemPrompt: "image",
+      sessionKey: randomUUID(), workspace: workspace(), marker: newMarker(), systemPrompt: "image",
       nativeTool: "generate_image",
     });
     try {
@@ -114,7 +117,7 @@ describe("writeAgentRecipe", () => {
 
   it("registers only the staged Pi tools as eager on the MCP server", () => {
     const recipe = writeAgentRecipe({
-      sessionKey: randomUUID(),
+      sessionKey: randomUUID(), workspace: workspace(),
       marker: newMarker(),
       systemPrompt: "prompt",
       mcpServer,
@@ -127,7 +130,7 @@ describe("writeAgentRecipe", () => {
 
   it("writes env entries as a YAML mapping, never a list", () => {
     const recipe = writeAgentRecipe({
-      sessionKey: randomUUID(),
+      sessionKey: randomUUID(), workspace: workspace(),
       marker: newMarker(),
       systemPrompt: "prompt",
       mcpServer: { ...mcpServer, env: { PI_TETHER: "1" } },
@@ -148,7 +151,7 @@ describe("writeAgentRecipe", () => {
 
 describe("private recipe ownership", () => {
   it("does not adopt or overwrite a directory it did not create", () => {
-    const input = { sessionKey: randomUUID(), marker: newMarker(), systemPrompt: "first" };
+    const input = { sessionKey: randomUUID(), workspace: workspace(), marker: newMarker(), systemPrompt: "first" };
     const recipe = writeAgentRecipe(input);
     expect(() => writeAgentRecipe({ ...input, systemPrompt: "second" })).toThrow(/EEXIST/);
     expect(readFileSync(recipe.path, "utf8")).toContain("\nfirst\n");

@@ -1,7 +1,7 @@
 {
   "name": "pi-agy-tether",
-  "version": "0.1.8",
-  "description": "Use your Google Antigravity subscription in Pi through the official agy ACP server",
+  "version": "0.1.10",
+  "description": "Use your Google Antigravity subscription in Pi through the official agy ACP server while Pi keeps your prompt, tools, and history.",
   "main": "index.ts",
   "keywords": [
     "pi-package",
@@ -35,7 +35,7 @@
   "dependencies": {
     "cross-spawn": "^7.0.6",
     "jpeg-js": "0.4.4",
-    "pi-tether-core": "0.1.0"
+    "pi-tether-core": "0.1.3"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.5.0",
@@ -47,7 +47,8 @@
     "vitest": "^3.0.0"
   },
   "scripts": {
-    "test": "vitest run --reporter=verbose",
+    "test": "vitest run --reporter=verbose && npm run test:usage",
+    "test:usage": "bash scripts/smoke-usage.sh",
     "typecheck": "tsc --noEmit",
     "scan:public": "node scripts/check-public-tree.mjs",
     "smoke:installed": "bash scripts/smoke-installed.sh"

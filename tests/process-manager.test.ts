@@ -1,7 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { expect, it, vi } from "vitest";
-import { forceKillProcess, killAllProcesses, registerProcess } from "../src/process-manager.js";
+import { cliEnvironment, forceKillProcess, killAllProcesses, registerProcess } from "../src/process-manager.js";
+
+it("disables the agy updater with Google's documented literal true", () => {
+  expect(cliEnvironment({ AGY_CLI_DISABLE_AUTO_UPDATE: "false" }).AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
+});
 
 it("escalates an abort whose SIGTERM was sent but did not stop the process", () => {
   vi.useFakeTimers();

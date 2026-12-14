@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.10
+
+- Record which agy conversation served each Pi session in Pi's journal (`pi-agy-tether:conversation`: Pi session id, agy conversation id, agy version, time; no content). The tether neither exports nor deletes agy's conversations; they stay in the tether home. A vendor value that is not a conversation id or version is recorded as a gap, not copied. The record is written as soon as agy creates the conversation, before any later open check. If Pi's journal cannot record it, the turn continues and the transport log says the conversation stays unmapped.
+- Record each ACP usage counter agy sends on its own, including on a partial terminal and an explicit 0; a counter it did not send is journaled as not reported instead of 0, in the Pi usage and in reconciliation records. Input and output are converted only when the total proves the convention (input without cache and output with thoughts, or the reverse); without a total, with input or output missing, or without a unique match (including a total both conventions fit with different splits), both are kept exactly as sent and the record says the convention is unknown; nothing is derived. With no priced counter reported, the price stays unavailable instead of 0. Comparisons with the step database use only reported counters, a partial terminal never replaces readable step rows, and a price computed with unreported counters says it is a partial estimate.
+- Journal available agy usage on unchecked versions and after reconciliation mismatches, with explicit confidence, in Pi and the optional flattrace recorder. Each step is appended and confirmed on its own: a failed append is logged by error code only, the other steps are still recorded, and only the unconfirmed step is retried at the next observation; a failed exit checkpoint does not stop cleanup or other processes' checkpoints.
+
+## 0.1.9
+
+- **Sign in once more after updating:** run `/agy-login`. agy now runs in the tether's own persistent home, `~/.local/share/pi-agy-tether/agy-home` (passed with agy's built-in `--gemini-dir`), shared by every Pi process. `/agy-login` signs that home in with agy's official flow; agy keeps and renews the login there like any install. The tether no longer links your own `~/.gemini` login into a per-process directory. agy 1.5.30 replaces that link when it refreshes the login, which stopped every turn with a false "login metadata symlink replaced" error.
+- A missing or expired login now stops with agy's own "Authentication required" and points to `/agy-login`. `/agy-cli` and `/agy-doctor` show the agy home, whether agy accepted its login, the plan agy reports, and the account agy named at the last sign-in.
+- Each session's agent recipe and core-tool hook now live in that session's private workspace (`.agents/`), so concurrent sessions never share them and nothing accumulates in the shared home. The home holds only what agy keeps, plus the tether's `toolPermission: strict` setting, written atomically.
+- Run Pi tools on Antigravity CLI 1.5.30, which routes them through its generic `call_mcp_tool`. The tether had refused every Pi tool call there. It still authorizes only tools Pi declared for the session, on its own `pi` server.
+- A tool call the tether refuses no longer ends the turn as a silent success. Every refused call is recorded on the Pi message as a `tool-denied` diagnostic (names only), however the turn ends. If the turn produced no reply, Pi shows an error naming the denied call and keeps the reported usage.
+- The agy home must be an absolute, private directory owned by you; the tether refuses a linked or shared one, ignores a relative `XDG_DATA_HOME`, and gives no terminal sign-in command for a home it would refuse.
+- The tether creates agy's `settings.json` only when no file exists and never rewrites an existing one. An existing file that is unreadable, invalid or not already `toolPermission: strict` stops with a diagnostic naming it.
+- Support Antigravity CLI 1.5.23 and 1.5.24 for per-turn tool-handoff token usage, single-text tool-result clip reporting, and single-turn input budgeting (192,000-byte cutoff). The 10,240-byte tool-result cap is unchanged; 1.5.24 no longer adds 78 bytes of timestamps to those results.
+- Bind Pi tool-handoff token usage to the exact Antigravity conversation step. Report zero additional spend only for verified siblings in a parallel tool batch. Leave unmatched or ambiguous episodes unavailable, resume after the missing boundary is verified, and never fold an earlier episode's spend into the final reply.
+- Keep agy's capacity retry notices out of assistant replies and replay history. Report notice-only failures as errors with unavailable usage; only let Pi retry capacity failures before a Pi tool may have run. Do not treat vendor failures as successful startup checks or history imports. Start a fresh ACP session for the next turn after the recognized vendor `NOT_FOUND` response.
+- Include agy 1.5.24 in the README's verified usage and 192,000-byte single-turn input limit lists.
+- Return an exhausted Antigravity subscription quota as a non-retryable Pi error with the reset countdown when available, rather than as an assistant reply.
+- Use Google's documented `AGY_CLI_DISABLE_AUTO_UPDATE=true` when launching Antigravity.
+
 ## 0.1.8
 
 - Report token usage for Pi tool turns when using Antigravity CLI 1.5.12.

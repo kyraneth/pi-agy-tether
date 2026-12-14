@@ -6,6 +6,7 @@ import { expect, it } from "vitest";
 import { createEventBridge } from "../src/event-bridge.js";
 import { PromptUsage } from "../src/prompt-usage.js";
 import recording from "./fixtures/agy-1.5.12-usage.json";
+import { pbInference, pbTool } from "./fixtures/usage-witness.js";
 
 const sessionId = "54321000-0000-4000-a000-000000000001";
 const cases = recording.cases;
@@ -21,16 +22,20 @@ function replay(version: string, c: typeof cases["1"], handoffs: number) {
   const db = new DatabaseSync(join(dir, "conversations", `${sessionId}.db`));
   try {
     db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)");
-    const insert = db.prepare("INSERT INTO steps VALUES(?, 15, ?)");
-    insert.run(c.baselineIndex, Buffer.alloc(0)); // Old step must not contribute.
+    const insert = db.prepare("INSERT INTO steps VALUES(?, ?, ?)");
+    insert.run(c.baselineIndex, 15, Buffer.alloc(0)); // Old step must not contribute.
     const prompt = PromptUsage.begin(dir, sessionId, version);
     let bridge = createEventBridge({ push() {} }, model);
     const episodes: ReturnType<typeof bridge.getOutput>["usage"][] = [];
     for (const [i, step] of c.steps.entries()) {
-      insert.run(step.idx, Buffer.from(step.metadataHex, "hex"));
+      const execution = i + 1;
+      insert.run(step.idx, 15, pbInference(step.idx, execution, step.metadataHex, sessionId));
       bridge.handleUpdate(c.updates[i]!.params.update);
       if (i < handoffs) {
-        bridge.applyUsage(prompt.handoff(bridge.contextTokens()));
+        const toolCallId = `recorded_${i}`;
+        const toolName = "mcp_pi_read";
+        insert.run(step.idx + 1, 132, pbTool(step.idx + 1, execution, toolCallId, toolName, sessionId));
+        bridge.applyUsage(prompt.handoff(bridge.contextTokens(), { toolCallId, toolName }));
         bridge.pushToolCall({ id: String(i), name: "read", arguments: {} });
         episodes.push(bridge.getOutput().usage);
         bridge = createEventBridge({ push() {} }, model);
@@ -70,9 +75,12 @@ it("reports all spend but keeps latest occupancy for a recorded native-search pr
 });
 
 it.each(["1.5.11", "1.5.13", "1.5.15", "1.5.17", "1.5.12-dev", ""])(
-  "fails closed with valid DB data on unverified version %j", version => {
+  "retains observed DB data with confidence on unverified version %j", version => {
     const episodes = replay(version, cases["1"], 1);
     expect(episodes).toHaveLength(2);
-    for (const usage of episodes) expect(usage).toMatchObject({ availability: "unavailable", input: null });
+    for (const [i, usage] of episodes.entries()) expect(usage).toMatchObject({
+        availability: "reported", ...cases["1"].steps[i]!.counts,
+        transport: { basis: "agy-step-db", versionVerified: false, reason: expect.stringMatching(/not been verified/) },
+      });
   },
 );

@@ -4,7 +4,7 @@
  * Every `PI_AGY_TETHER_*` variable changes what the provider does. A host using
  * this extension passes settings into subprocesses, so the suite clears them
  * and gives each test fresh XDG/state/agent directories: a developer's real
- * tether home (private gemini home, linked login) must never leak in.
+ * tether home (the agy home and its login) must never leak in.
  */
 import { beforeEach } from "vitest";
 import { mkdtempSync } from "node:fs";

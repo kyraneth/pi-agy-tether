@@ -16,6 +16,8 @@ import {
   type ThinkingContent,
   type ToolCall,
 } from "@earendil-works/pi-ai";
+import { applyTetherUsage, type TetherUsageInput } from "pi-tether-core/usage";
+import { hasGeneratedOutput, trackVendorNotices, type AgyVendorNotice, type VendorPromptFailure } from "./vendor-notices.js";
 
 export const PROVIDER_ID = "pi-agy-tether";
 
@@ -47,6 +49,9 @@ export interface EventBridge {
   applyResult(result: AcpPromptResult, counts?: ReturnType<typeof acpUsage>): void;
   /** Append a provider diagnostic as a text block (used for exit detail). */
   appendMarker(text: string): void;
+  /** Classify terminal notices or release any buffered model text. */
+  vendorFailure(stopReason: string | undefined, counts: ReturnType<typeof acpUsage>): VendorPromptFailure | undefined;
+  sawNotFound(): boolean;
   /** Close any open text/thinking block before `toolcall_end` or `done`. */
   finalizeBlocks(): void;
   getOutput(): AssistantMessage;
@@ -57,37 +62,85 @@ function finite(n: unknown): n is number {
   return typeof n === "number" && Number.isFinite(n) && n >= 0;
 }
 
-/** ACP native usage → Pi usage. agy can report input with or without cache. */
-export function acpUsage(u: AcpPromptResult["usage"]): {
+export interface UsageConfidence {
+  basis: "agy-step-db" | "agy-acp-terminal";
+  agyVersion: string;
+  versionVerified: boolean;
+  /** Null when the known version and available cross-checks agree. */
+  reason: string | null;
+  reconciliation?: {
+    contextTokens?: { agyStep: number; acp: number | null };
+    prompt?: { agyStep: ReportedCounters; acp: ReportedCounters | null; unreadableOccupancy: number };
+    acpTerminal?: Record<string, number | null>;
+  };
+}
+
+export interface UsageCounters {
   input: number;
   output: number;
   cacheRead: number;
   cacheWrite: number;
   reasoning: number;
   totalTokens: number;
+}
+/** Counters as journaled: null when agy did not report that counter. */
+export type ReportedCounters = Record<keyof UsageCounters, number | null>;
+export interface AgyUsage extends UsageCounters {
   present: boolean;
-} {
-  const cached = finite(u?.cachedReadTokens) ? u!.cachedReadTokens! : 0;
-  const writes = finite(u?.cachedWriteTokens) ? u!.cachedWriteTokens! : 0;
-  const input = finite(u?.inputTokens) ? u!.inputTokens! : 0;
-  const completion = finite(u?.outputTokens) ? u!.outputTokens! : 0;
-  const reasoning = finite(u?.thoughtTokens) ? u!.thoughtTokens! : 0;
-  // When the terminal reconciles, its input excludes cache and its output
-  // already includes thoughts. Keep the old fallback for other payloads.
-  const cache = cached + writes;
-  const inputIsUncached = u?.totalTokens === input + cache + completion;
-  const output = inputIsUncached ? completion : completion + reasoning;
-  const total = finite(u?.totalTokens) ? u!.totalTokens! : input + output;
-  return {
-    input: inputIsUncached ? input : Math.max(0, input - cache),
-    output,
-    cacheRead: cached,
-    cacheWrite: writes,
-    reasoning,
-    totalTokens: total,
-    present: finite(u?.inputTokens) && finite(u?.outputTokens) &&
-      input + completion + cache + reasoning > 0,
+  confidence?: UsageConfidence;
+  /** Counters the ACP payload did not carry: unknown, not zero. Arithmetic uses 0 for them. */
+  missing?: (keyof UsageCounters)[];
+  /** Uncertainty about how the reported counters relate, for the journal. */
+  notes?: string[];
+}
+
+/**
+ * ACP native usage → Pi usage. agy can report input with or without cache;
+ * only the total shows which (every recorded agy build sends one). Each
+ * counter stands on its own: one agy sent (including an explicit 0) is kept,
+ * one it omitted is listed in `missing` (arithmetic uses 0 for it). Without a
+ * total, input and output are kept exactly as sent, nothing is derived, and
+ * `notes` records that their accounting convention is unknown.
+ */
+export function acpUsage(u: AcpPromptResult["usage"]): AgyUsage {
+  const value = (n: number | undefined) => finite(n) ? n! : null;
+  const input = value(u?.inputTokens), completion = value(u?.outputTokens), cached = value(u?.cachedReadTokens);
+  const writes = value(u?.cachedWriteTokens), reasoning = value(u?.thoughtTokens), total = value(u?.totalTokens);
+  // Convert only on positive evidence from the total: either input excludes
+  // cache and output already includes thoughts (total = input + cache +
+  // output, the measured 1.5.x terminal), or input includes cache and output
+  // excludes thoughts (total = input + output + thoughts). Without a total, a
+  // missing input or output, or no unique match, keep both as sent.
+  const cache = (cached ?? 0) + (writes ?? 0);
+  const whole = total !== null && input !== null && completion !== null;
+  const uncached = whole && total === input + cache + completion;
+  const inclusive = whole && total === input + completion + (reasoning ?? 0);
+  // Both fit only when cache equals thoughts; the splits then differ unless both are 0.
+  const tie = uncached && inclusive && (cache !== 0 || (reasoning ?? 0) !== 0);
+  const convention = tie ? undefined : uncached ? "uncached" : inclusive ? "inclusive" : undefined;
+  const counters: Record<keyof UsageCounters, number | null> = {
+    input: input === null ? null : convention === "inclusive" ? Math.max(0, input - cache) : input,
+    output: completion === null ? null : convention === "inclusive" ? completion + (reasoning ?? 0) : completion,
+    cacheRead: cached, cacheWrite: writes, reasoning, totalTokens: total,
   };
+  const present = [input, completion, cached, writes, reasoning, total].some(n => n !== null);
+  const missing = (Object.keys(counters) as (keyof UsageCounters)[]).filter(key => counters[key] === null);
+  return {
+    input: counters.input ?? 0, output: counters.output ?? 0, cacheRead: counters.cacheRead ?? 0,
+    cacheWrite: counters.cacheWrite ?? 0, reasoning: counters.reasoning ?? 0, totalTokens: counters.totalTokens ?? 0,
+    present,
+    ...(missing.length ? { missing } : {}),
+    ...(present && !convention && (input !== null || completion !== null) ? { notes: [total === null
+      ? "agy sent no total, so whether its input includes cache and its output includes thoughts is unknown; input and output are kept as sent"
+      : "agy's counters do not show whether its input includes cache and its output includes thoughts; input and output are kept as sent"] } : {}),
+  };
+}
+
+/** The counters to journal: a counter agy did not send is null (not reported), never 0. */
+export function reportedCounters({ present: _, confidence: __, missing, notes: ___, ...counters }: AgyUsage): ReportedCounters {
+  const reported: ReportedCounters = { ...counters };
+  for (const key of missing ?? []) reported[key] = null;
+  return reported;
 }
 
 export function mapStopReason(reason: string | undefined): "stop" | "length" | "toolUse" | "aborted" {
@@ -112,7 +165,7 @@ const UNAVAILABLE_COST = {
 // Keep the shape (including cost) and leave positive occupancy in totalTokens.
 export function unavailableUsage(): AssistantMessage["usage"] {
   return {
-    input: null, output: null, cacheRead: null, cacheWrite: null, totalTokens: 0,
+    input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null, totalTokens: 0,
     availability: "unavailable", cost: { ...UNAVAILABLE_COST },
   } as unknown as AssistantMessage["usage"];
 }
@@ -120,7 +173,9 @@ export function unavailableUsage(): AssistantMessage["usage"] {
 export function createEventBridge(
   stream: Pick<AssistantMessageEventStream, "push">,
   model: Model<any>,
+  vendor?: { version: string; onNotice?: (notice: AgyVendorNotice) => void },
 ): EventBridge {
+  const notices = trackVendorNotices(vendor?.version, appendText, vendor?.onNotice);
   let started = false;
   let textBlock: { index: number; text: string } | undefined;
   let thinkingBlock: { index: number; text: string } | undefined;
@@ -225,11 +280,13 @@ export function createEventBridge(
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
         if (update.content?.type === "text" && typeof update.content.text === "string")
-          appendText(update.content.text);
+          notices.push(update.content.text);
         return;
       case "agent_thought_chunk":
-        if (update.content?.type === "text" && typeof update.content.text === "string")
+        if (update.content?.type === "text" && typeof update.content.text === "string" && update.content.text) {
+          notices.flush();
           appendThinking(update.content.text);
+        }
         return;
       case "usage_update":
         // agy emits each inference step's total token count (`used`) before
@@ -256,6 +313,7 @@ export function createEventBridge(
     name: string;
     arguments: Record<string, unknown>;
   }): void {
+    notices.flush();
     start();
     closeBlocks();
     const index = output.content.length;
@@ -271,16 +329,30 @@ export function createEventBridge(
     output.stopReason = "toolUse";
   }
 
-  function applyUsage(counts: ReturnType<typeof acpUsage>): void {
-    if (!counts.present) return;
-    const { present: _, ...usage } = counts;
-    Object.assign(output.usage, usage, {
-      totalTokens: lastStepUsed ?? counts.totalTokens, availability: "reported",
-    });
-    if (model.cost && Object.values(model.cost).some(rate => typeof rate === "number" && rate > 0)) {
-      calculateCost(model, output.usage);
-      Object.assign(output.usage.cost, { basis: "API-equivalent" });
+  function applyUsage(counts: AgyUsage): void {
+    const { present, confidence } = counts;
+    const counters = reportedCounters(counts);
+    let cost: TetherUsageInput["cost"];
+    // A price needs at least one priced counter agy actually reported; with none
+    // the cost stays unavailable rather than an estimate of 0.
+    const priceable = (["input", "output", "cacheRead", "cacheWrite"] as const).some(key => !counts.missing?.includes(key));
+    if (present && priceable && model.cost && Object.values(model.cost).some(rate => typeof rate === "number" && rate > 0)) {
+      // Unreported counters price as 0 here; core flags them as not reported.
+      const { present: _, confidence: __, missing: ___, notes: ____, ...numeric } = counts;
+      const estimate = calculateCost(model, { ...numeric, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+      cost = { ...estimate, basis: "list-price-estimate" };
     }
+    applyTetherUsage(output, {
+      ...(present ? counters : {}), contextTokens: lastStepUsed,
+      basis: confidence?.basis ?? "agy-acp-terminal", versionVerified: confidence?.versionVerified ?? null,
+      reason: [confidence?.reason ?? (present ? null : "agy did not report attributable spend"),
+        present && counts.missing?.length ? `${counts.missing.join(", ")} not reported by agy` : null,
+        ...(present ? counts.notes ?? [] : []),
+        cost && counts.missing?.length ? "price is a partial estimate: unreported counters are priced as 0" : null]
+        .filter(Boolean).join("; ") || null,
+      reconciliation: confidence ? { agyVersion: confidence.agyVersion, ...confidence.reconciliation } : undefined,
+      cost,
+    });
   }
 
   function applyResult(result: AcpPromptResult, counts = acpUsage(result.usage)): void {
@@ -303,7 +375,11 @@ export function createEventBridge(
     applyUsage,
     applyResult,
     appendMarker,
-    finalizeBlocks: closeBlocks,
+    vendorFailure: (stopReason, counts) => notices.terminalFailure(
+      stopReason, hasGeneratedOutput(counts.output, counts.reasoning), () => output.content.length > 0,
+    ),
+    sawNotFound: notices.sawNotFound,
+    finalizeBlocks() { notices.flush(); closeBlocks(); },
     getOutput: () => output,
     started: () => started,
   };

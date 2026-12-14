@@ -1,0 +1,4 @@
+{
+  "recovered": "\n⚠ API error (attempt 1): UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high on the server\n",
+  "final": "\n⚠ API error (attempt 1): UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high on the server\n\n⚠ API error (attempt 2): UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high on the server\n\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"
+}

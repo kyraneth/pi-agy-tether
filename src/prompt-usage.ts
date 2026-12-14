@@ -1,14 +1,54 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { acpUsage, type AcpPromptResult } from "./event-bridge.js";
+import { errorCode, logTransportFact } from "./degradations.js";
+import { acpUsage, reportedCounters, type AcpPromptResult, type ReportedCounters, type AgyUsage as Counts, type UsageConfidence, type UsageCounters } from "./event-bridge.js";
 
-type Counts = ReturnType<typeof acpUsage>;
+type StepOrigin = { stepIdx: number; executionIdx: number; conversationId: string };
+type DecodedInference = { idx: number; kind: "inference"; counts?: Counts; origin?: StepOrigin; timestamp: string | null };
+
+type StepUsageRow = { idx: number; timestamp: string | null; origin: StepOrigin | null } & {
+  [K in Exclude<keyof UsageCounters, "totalTokens">]: number | null;
+};
+
+export interface UsageObservation {
+  conversationId: string;
+  baselineIdx: number | null;
+  phase: "handoff" | "terminal" | "retired";
+  /** New or changed observations; upsert by conversationId/idx, never sum with turns. */
+  rows: StepUsageRow[];
+  databaseReadable: boolean;
+  confidence: UsageConfidence;
+  acpContextTokens: number | null;
+  acpTerminalUsage?: { [K in keyof NonNullable<AcpPromptResult["usage"]>]-?: number | null };
+}
+export type RecordUsageObservation = (observation: UsageObservation) => void;
+type DecodedToolCall = {
+  idx: number; kind: "tool";
+  ids: ReadonlySet<string>;
+  toolName?: string;
+  origin?: StepOrigin;
+};
+type DecodedRow = DecodedInference | DecodedToolCall;
+type PendingWitness = { toolCallId: string; toolName?: string } | null;
+
+export interface HandoffWitness {
+  toolCallId: string | undefined;
+  toolName?: string;
+}
+
 const counters = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens"] as const;
-// Exact versions whose step schema reconciled with live ACP terminals.
-const verifiedStepUsageVersions = new Set(["1.5.12", "1.5.16"]);
+// Exact versions whose usage and tool witness schemas reconciled with live ACP terminals.
+const verifiedStepUsageVersions = new Set(["1.5.12", "1.5.16", "1.5.23", "1.5.24"]);
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+function zeroSpend(): Counts {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, present: true };
+}
+
+type WireValue = number | Uint8Array | undefined;
 
 /** Read only requested protobuf scalars / a nested message; never decode step content. */
-function fields(bytes: Uint8Array, wanted: readonly number[]) {
+function* wireFields(bytes: Uint8Array, wanted: readonly number[]): Iterable<[number, WireValue]> {
   let i = 0;
   const take = (n: number) => {
     if (n < 0 || n > bytes.length - i) throw new Error("truncated protobuf");
@@ -25,7 +65,6 @@ function fields(bytes: Uint8Array, wanted: readonly number[]) {
     }
     throw new Error("malformed varint");
   }
-  const out = new Map<number, number | Uint8Array>();
   while (i < bytes.length) {
     const tag = Number(varint());
     if (!Number.isSafeInteger(tag) || tag < 8) throw new Error("invalid protobuf tag");
@@ -39,18 +78,30 @@ function fields(bytes: Uint8Array, wanted: readonly number[]) {
       value = bytes.subarray(i - n, i);
     } else if (wire === 1 || wire === 5) take(wire === 1 ? 8 : 4);
     else throw new Error("unknown protobuf wire type");
-    if (wanted.includes(field)) {
-      if (out.has(field) || value === undefined) throw new Error("invalid usage field");
-      out.set(field, value);
-    }
+    if (wanted.includes(field)) yield [field, value];
+  }
+}
+
+function fields(bytes: Uint8Array, wanted: readonly number[]) {
+  const out = new Map<number, Exclude<WireValue, undefined>>();
+  for (const [field, value] of wireFields(bytes, wanted)) {
+    if (out.has(field) || value === undefined) throw new Error("invalid metadata field");
+    out.set(field, value);
   }
   return out;
 }
 
-function stepUsage(metadata: Uint8Array): Counts {
+function utf8(value: number | Uint8Array | undefined): string {
+  if (!(value instanceof Uint8Array)) throw new Error("expected protobuf string");
+  const text = utf8Decoder.decode(value);
+  if (!text) throw new Error("empty protobuf string");
+  return text;
+}
+
+function stepUsage(top: Map<number, number | Uint8Array>): Counts {
   // Verified trajectory schema: LLM step (type 15), StepMetadata.usage (9).
   // `usage_update.used` checks the latest step total, not the spend breakdown.
-  const bytes = fields(metadata, [9]).get(9);
+  const bytes = top.get(9);
   if (!(bytes instanceof Uint8Array)) throw new Error("no step usage");
   const tags = fields(bytes, [2, 3, 4, 5, 9]);
   const get = (tag: number) => {
@@ -60,8 +111,66 @@ function stepUsage(metadata: Uint8Array): Counts {
   };
   const input = get(2), output = get(3), cacheWrite = get(4), cacheRead = get(5), reasoning = get(9);
   const totalTokens = input + output + cacheRead + cacheWrite;
-  if (!Number.isSafeInteger(totalTokens) || !totalTokens || reasoning > output) throw new Error("invalid step usage");
-  return { input, output, cacheRead, cacheWrite, reasoning, totalTokens, present: true };
+  if (!Number.isSafeInteger(totalTokens)) throw new Error("invalid step usage");
+  return { input, output, cacheRead, cacheWrite, reasoning, totalTokens, present: totalTokens > 0 || reasoning > 0 };
+}
+
+function stepTimestamp(top: Map<number, number | Uint8Array>): string | null {
+  // StepMetadata field 1 holds the vendor step time (protobuf Timestamp).
+  const bytes = top.get(1);
+  if (!(bytes instanceof Uint8Array)) return null;
+  const tags = fields(bytes, [1, 2]);
+  const seconds = tags.get(1);
+  const nanos = tags.get(2) ?? 0;
+  if (typeof seconds !== "number" || !Number.isSafeInteger(seconds) ||
+      typeof nanos !== "number" || !Number.isInteger(nanos) || nanos < 0 || nanos >= 1e9) return null;
+  const date = new Date(seconds * 1000 + Math.floor(nanos / 1e6));
+  return Number.isNaN(date.valueOf()) ? null : date.toISOString();
+}
+
+function stepOrigin(top: Map<number, number | Uint8Array>): StepOrigin {
+  // StepMetadata.source (20): step index (2), execution index (3), conversation id (4).
+  const bytes = top.get(20);
+  if (!(bytes instanceof Uint8Array)) throw new Error("no step origin");
+  const tags = fields(bytes, [2, 3, 4]);
+  const num = (tag: number) => {
+    const value = tags.get(tag) ?? 0; // default scalar omitted by protobuf
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+      throw new Error("invalid step origin scalar");
+    return value;
+  };
+  return { stepIdx: num(2), executionIdx: num(3), conversationId: utf8(tags.get(4)) };
+}
+
+function decodeToolCall(idx: number, metadata: Uint8Array): DecodedToolCall {
+  // StepMetadata.tool_call (4) on MCP tool-call steps (type 132): id (1), name (2).
+  // Never decode tool arguments (3) or signature payload (7).
+  const row: DecodedToolCall = { idx, kind: "tool", ids: new Set<string>() };
+  try {
+    const top = fields(metadata, [4, 20]);
+    const header = top.get(4);
+    if (!(header instanceof Uint8Array)) throw new Error("no tool call metadata");
+    const tags = fields(header, [1, 2]);
+    const id = utf8(tags.get(1));
+    const name = utf8(tags.get(2));
+    const origin = stepOrigin(top);
+    return { ...row, ids: new Set([id]), toolName: name, origin };
+  } catch {
+    // A malformed row is not a witness. But any legible IDs still make an
+    // otherwise valid row for the same call ambiguous, even on a bad tail.
+    const ids = new Set<string>();
+    try {
+      for (const [, header] of wireFields(metadata, [4])) {
+        if (!(header instanceof Uint8Array)) continue;
+        try {
+          for (const [, id] of wireFields(header, [1])) {
+            try { ids.add(utf8(id)); } catch { /* not a legible ID */ }
+          }
+        } catch { /* keep IDs parsed before the malformed field */ }
+      }
+    } catch { /* keep IDs parsed before the malformed field */ }
+    return { ...row, ids };
+  }
 }
 
 function readDatabase<T>(path: string, read: (db: import("node:sqlite").DatabaseSync) => T): T | undefined {
@@ -80,63 +189,412 @@ function readDatabase<T>(path: string, read: (db: import("node:sqlite").Database
   }
 }
 
-/** One ACP prompt spans N Pi tool-use episodes plus one terminal episode. */
-export class PromptUsage {
-  private attributed = acpUsage(undefined);
-  private handoffs = 0;
-  private lost = false;
+function readPromptSteps(path: string, afterIdx: number): DecodedRow[] | undefined {
+  return readDatabase(path, connection => {
+    const out: DecodedRow[] = [];
+    for (const row of connection.prepare(
+      "SELECT idx, step_type, metadata FROM steps WHERE step_type IN (15, 132) AND idx > ? ORDER BY idx",
+    ).iterate(afterIdx)) {
+      if (typeof row.idx !== "number" || !Number.isSafeInteger(row.idx)) return undefined;
+      if (row.step_type === 15) {
+        let counts: Counts | undefined;
+        let origin: StepOrigin | undefined;
+        let timestamp: string | null = null;
+        if (row.metadata instanceof Uint8Array) {
+          // Decode each available field independently: a bad timestamp or
+          // origin is not a reason to lose otherwise readable counters.
+          try {
+            for (const [field, value] of wireFields(row.metadata, [1, 9, 20])) {
+              if (value === undefined) continue;
+              const top = new Map([[field, value]]);
+              try {
+                if (field === 1) timestamp = stepTimestamp(top);
+                else if (field === 9) counts = stepUsage(top);
+                else origin = stepOrigin(top);
+              } catch { /* keep the other fields */ }
+            }
+          } catch { /* keep fields decoded before a malformed tail */ }
+        }
+        out.push({ idx: row.idx, kind: "inference", counts, origin, timestamp });
+      } else if (row.step_type === 132) {
+        out.push(row.metadata instanceof Uint8Array
+          ? decodeToolCall(row.idx, row.metadata)
+          : { idx: row.idx, kind: "tool", ids: new Set() });
+      }
+    }
+    return out;
+  });
+}
 
-  private constructor(private path?: string, private cursor?: number) {}
+function hasSessionOrigin(row: DecodedRow, sessionId: string): row is DecodedRow & { origin: StepOrigin } {
+  return (
+    row.origin !== undefined &&
+    row.origin.stepIdx === row.idx &&
+    row.origin.conversationId === sessionId
+  );
+}
 
-  static begin(path: string, sessionId: string, version: string): PromptUsage {
-    if (!verifiedStepUsageVersions.has(version) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId))
-      return new PromptUsage();
-    const db = join(path, "conversations", `${sessionId}.db`);
-    const cursor = readDatabase(db, connection => connection.prepare(
-      "SELECT coalesce(max(idx), -1) AS cursor FROM steps WHERE step_type = 15",
-    ).get()?.cursor);
-    return new PromptUsage(db, typeof cursor === "number" ? cursor : undefined);
+/**
+ * Validate every inference row counted in a witnessed episode interval:
+ * exact session conversation, matching step index, valid usage counts,
+ * strictly increasing execution index after the prior anchor, and unique
+ * execution index across all observed inference rows.
+ */
+function validateWitnessedSlice(
+  allRows: readonly DecodedRow[],
+  slice: readonly DecodedInference[],
+  sessionId: string,
+  prevExecutionIdx: number | undefined,
+): boolean {
+  if (slice.length === 0) return false;
+  let lastExe = prevExecutionIdx;
+  for (const row of slice) {
+    if (!row.counts?.present || !hasSessionOrigin(row, sessionId)) return false;
+    const exe = row.origin.executionIdx;
+    if (lastExe !== undefined && exe <= lastExe) return false;
+    for (const other of allRows) {
+      if (
+        other.kind === "inference" &&
+        other.idx !== row.idx &&
+        other.origin?.executionIdx === exe
+      ) return false;
+    }
+    lastExe = exe;
+  }
+  return true;
+}
+
+/**
+ * Bind an ACP tool call to its exact originating LLM inference row (step_type = 15)
+ * using the persisted MCP tool-call step (step_type = 132) and shared execution origin.
+ */
+function bindToolCall(
+  rows: readonly DecodedRow[],
+  sessionId: string,
+  witness: { toolCallId: string; toolName?: string },
+): { inference: DecodedInference & { origin: StepOrigin }; tool: DecodedToolCall & { origin: StepOrigin } } | undefined {
+  let tool: DecodedToolCall | undefined;
+  let toolPos = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (row.kind !== "tool" || !row.ids.has(witness.toolCallId)) continue;
+    if (tool) return undefined; // duplicate toolCallId is ambiguous
+    tool = row;
+    toolPos = i;
+  }
+  if (!tool?.toolName || !hasSessionOrigin(tool, sessionId)) return undefined;
+  if (witness.toolName !== undefined && tool.toolName !== witness.toolName) return undefined;
+
+  let inference: DecodedInference | undefined;
+  for (let i = toolPos - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row.kind === "inference") {
+      inference = row;
+      break;
+    }
+  }
+  if (!inference || !hasSessionOrigin(inference, sessionId)) return undefined;
+  if (inference.origin.executionIdx !== tool.origin.executionIdx) return undefined;
+
+  for (const row of rows) {
+    if (
+      row.kind === "inference" &&
+      row.idx !== inference.idx &&
+      row.origin?.executionIdx === inference.origin.executionIdx
+    ) return undefined;
   }
 
-  handoff(contextTokens?: number): Counts {
-    this.handoffs++;
-    const cursor = this.cursor;
-    const step = this.path && cursor !== undefined && !this.lost && contextTokens
-      ? readDatabase(this.path, connection => {
-          // One atomic prefix read. If there were several inference steps (e.g.
-          // native search before a Pi tool), include all since the last handoff.
-          let latest: Counts | undefined;
-          let end = cursor;
-          const sum = acpUsage(undefined);
-          for (const row of connection.prepare(
-            "SELECT idx, metadata FROM steps WHERE step_type = 15 AND idx > ? ORDER BY idx",
-          ).iterate(cursor)) {
-            if (!(row.metadata instanceof Uint8Array) || typeof row.idx !== "number") return;
-            latest = stepUsage(row.metadata);
-            end = row.idx;
-            for (const key of counters) sum[key] += latest[key];
-          }
-          if (latest?.totalTokens !== contextTokens) return;
-          return { end, sum: { ...sum, present: true } };
-        })
-      : undefined;
-    if (!step) {
-      this.lost = true;
-      return acpUsage(undefined);
+  return { inference, tool };
+}
+
+function sumRows(rows: readonly DecodedInference[]): Counts {
+  const sum = zeroSpend();
+  for (const row of rows) {
+    for (const key of counters) sum[key] += row.counts![key];
+  }
+  return sum;
+}
+
+function inferences(rows: readonly DecodedRow[] = []): DecodedInference[] {
+  return rows.filter((row): row is DecodedInference => row.kind === "inference");
+}
+
+function observedCounters(counts: Counts): ReportedCounters {
+  return reportedCounters(counts);
+}
+
+function numericOrNull(value: number | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function rawTerminal(acp: AcpPromptResult["usage"]) {
+  return {
+    inputTokens: numericOrNull(acp?.inputTokens), outputTokens: numericOrNull(acp?.outputTokens),
+    cachedReadTokens: numericOrNull(acp?.cachedReadTokens), cachedWriteTokens: numericOrNull(acp?.cachedWriteTokens),
+    thoughtTokens: numericOrNull(acp?.thoughtTokens), totalTokens: numericOrNull(acp?.totalTokens),
+  };
+}
+
+/** One ACP prompt spans N Pi tool-use episodes plus one terminal episode. */
+export class PromptUsage {
+  private anchoredSteps = new Set<number>();
+  // Occupancy for an exactly witnessed row whose usage scalars are unreadable.
+  // Used only to check completeness, never as that row's spend or identity.
+  private boundOccupancy = new Map<number, number>();
+  private seenToolCallIds = new Set<string>();
+  private unanchoredCalls: PendingWitness[] = [];
+  private handoffs = 0;
+  private lastExecutionIdx?: number;
+  private terminalObserved = false;
+  private cursor?: number;
+  private lastToolIdx?: number;
+
+  private constructor(
+    private readonly path: string | undefined,
+    private readonly sessionId: string,
+    private readonly version: string,
+    private readonly baseline: number | undefined,
+    private record: RecordUsageObservation | undefined,
+    private readonly observed: Map<number, string>,
+  ) {
+    this.cursor = this.lastToolIdx = baseline;
+  }
+
+  static begin(path: string, sessionId: string, version: string, record?: RecordUsageObservation,
+    observed = new Map<number, string>(),
+  ): PromptUsage {
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId))
+      return new PromptUsage(undefined, sessionId, version, undefined, record, observed);
+    const db = join(path, "conversations", `${sessionId}.db`);
+    let cursor = readDatabase(db, connection => connection.prepare(
+      "SELECT coalesce(max(idx), -1) AS cursor FROM steps",
+    ).get()?.cursor);
+    if (cursor === undefined) {
+      try { lstatSync(db); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") cursor = -1;
+      }
     }
-    this.cursor = step.end;
-    for (const key of counters) this.attributed[key] += step.sum[key];
-    return step.sum;
+    return new PromptUsage(db, sessionId, version,
+      typeof cursor === "number" && Number.isSafeInteger(cursor) ? cursor : undefined, record, observed);
+  }
+
+  // With no baseline, the conversation is readable evidence but not a prompt
+  // interval. The adapter leaves such observations unbound to a Pi turn.
+  private read() { return this.path ? readPromptSteps(this.path, this.baseline ?? -1) : undefined; }
+
+  private confidence(
+    reason: string | null,
+    reconciliation?: UsageConfidence["reconciliation"],
+    basis: UsageConfidence["basis"] = "agy-step-db",
+  ): UsageConfidence {
+    const versionVerified = verifiedStepUsageVersions.has(this.version);
+    const versionReason = versionVerified ? null : "agy version has not been verified against live ACP";
+    return {
+      basis, agyVersion: this.version, versionVerified,
+      reason: [versionReason, reason].filter(Boolean).join("; ") || null,
+      ...(reconciliation ? { reconciliation } : {}),
+    };
+  }
+
+  private observe(
+    phase: UsageObservation["phase"], rows: DecodedRow[] | undefined, counts: Counts,
+    contextTokens?: number, acp?: AcpPromptResult["usage"],
+  ): Counts {
+    if (this.record) {
+      const updates: StepUsageRow[] = [];
+      const signatures = new Map<number, string>();
+      for (const { idx, timestamp, origin, counts: step } of inferences(rows)) {
+        const row = { idx, timestamp, origin: origin ?? null, input: step?.input ?? null, output: step?.output ?? null,
+          cacheRead: step?.cacheRead ?? null, cacheWrite: step?.cacheWrite ?? null, reasoning: step?.reasoning ?? null };
+        const signature = JSON.stringify(row);
+        if (this.observed.get(idx) !== signature) {
+          signatures.set(idx, signature);
+          updates.push(row);
+        }
+      }
+      if (phase === "retired" && this.terminalObserved && !updates.length) return counts;
+      const observation = {
+        conversationId: this.sessionId, baselineIdx: this.baseline ?? null,
+        phase, databaseReadable: rows !== undefined,
+        confidence: counts.confidence!, acpContextTokens: contextTokens ?? null,
+        ...(phase === "terminal" ? { acpTerminalUsage: rawTerminal(acp) } : {}),
+      };
+      // Pi appends each step separately: confirm each one on its own, keep
+      // going after a failure, and leave only unconfirmed rows to retry.
+      const attempt = (stepRows: StepUsageRow[]) => {
+        try {
+          this.record!({ ...observation, rows: stepRows });
+          return true;
+        } catch (error) {
+          logTransportFact(`Pi's journal did not record an agy usage step (${phase}, error code ${errorCode(error)}); it stays unrecorded until a later observation records it.`, { repeat: true });
+          return false;
+        }
+      };
+      if (!updates.length) attempt([]);
+      for (const row of updates)
+        if (attempt([row])) this.observed.set(row.idx, signatures.get(row.idx)!);
+    }
+    return counts;
+  }
+
+  retired(): void {
+    if (!this.record) return;
+    this.observe("retired", this.read(), { ...acpUsage(undefined),
+      confidence: this.confidence(this.terminalObserved ? "step became observable after ACP terminal"
+        : "prompt retired without an observed ACP terminal") });
+    this.record = undefined;
+  }
+
+  /**
+   * Resolve all previously unanchored handoffs in exact order using their ACP
+   * toolCallId witnesses. Never advances the cursor past an unanchored boundary.
+   */
+  private resolveUnanchored(rows: readonly DecodedRow[]): boolean {
+    if (this.unanchoredCalls.length === 0) return true;
+    if (!this.sessionId || this.cursor === undefined || this.lastToolIdx === undefined) return false;
+    if (this.unanchoredCalls.some(call => call === null)) return false;
+
+    let nextCursor = this.cursor;
+    let nextToolIdx = this.lastToolIdx;
+    let nextExecutionIdx = this.lastExecutionIdx;
+    const anchored: number[] = [];
+    for (const call of this.unanchoredCalls) {
+      const bound = bindToolCall(rows, this.sessionId, call!);
+      if (!bound || bound.inference.idx < nextCursor || bound.tool.idx <= nextToolIdx) return false;
+      if (bound.inference.idx === nextCursor) {
+        if (nextExecutionIdx !== undefined && bound.inference.origin.executionIdx !== nextExecutionIdx) return false;
+      } else {
+        if (bound.inference.idx <= nextToolIdx) return false;
+        if (nextExecutionIdx !== undefined && bound.inference.origin.executionIdx <= nextExecutionIdx) return false;
+      }
+      nextCursor = bound.inference.idx;
+      nextToolIdx = bound.tool.idx;
+      nextExecutionIdx = bound.inference.origin.executionIdx;
+      anchored.push(bound.inference.idx);
+    }
+    this.cursor = nextCursor;
+    this.lastToolIdx = nextToolIdx;
+    this.lastExecutionIdx = nextExecutionIdx;
+    for (const idx of anchored) this.anchoredSteps.add(idx);
+    this.unanchoredCalls = [];
+    return true;
+  }
+
+  handoff(contextTokens?: number, witness?: HandoffWitness): Counts {
+    this.handoffs++;
+    const rows = this.read();
+    const finish = (counts: Counts, reason: string | null, reconciliation?: UsageConfidence["reconciliation"]) =>
+      this.observe("handoff", rows, { ...counts, confidence: this.confidence(reason, reconciliation) }, contextTokens);
+    const unknown = (reason: string) => finish(acpUsage(undefined), reason);
+    if (this.baseline === undefined || this.cursor === undefined || this.lastToolIdx === undefined ||
+        !witness?.toolCallId || this.seenToolCallIds.has(witness.toolCallId)) {
+      this.unanchoredCalls.push(null);
+      return unknown("cannot identify this handoff's inference (missing baseline or unique ACP tool witness)");
+    }
+
+    this.seenToolCallIds.add(witness.toolCallId);
+    const call = { toolCallId: witness.toolCallId, toolName: witness.toolName };
+    if (!rows || !this.resolveUnanchored(rows)) {
+      this.unanchoredCalls.push(call);
+      return unknown(rows ? "previous handoff boundary is unresolved" : "step database unreadable");
+    }
+
+    const bound = bindToolCall(rows, this.sessionId, call);
+    if (!bound || bound.inference.idx < this.cursor || bound.tool.idx <= this.lastToolIdx) {
+      this.unanchoredCalls.push(call);
+      return unknown("no unique ordered step for the ACP tool witness");
+    }
+
+    const { inference, tool } = bound;
+    if (inference.idx === this.cursor) {
+      if (!this.anchoredSteps.has(inference.idx) || this.lastExecutionIdx !== inference.origin.executionIdx) {
+        this.unanchoredCalls.push(call);
+        return unknown("same-step handoff is not anchored");
+      }
+      this.lastToolIdx = tool.idx;
+      return contextTokens === undefined ? finish(zeroSpend(), null)
+        : unknown("same-step handoff unexpectedly received a new ACP occupancy update");
+    }
+
+    if (inference.idx <= this.lastToolIdx ||
+        (this.lastExecutionIdx !== undefined && inference.origin.executionIdx <= this.lastExecutionIdx)) {
+      this.unanchoredCalls.push(call);
+      return unknown("step execution does not follow the preceding handoff");
+    }
+
+    const previous = this.cursor;
+    this.cursor = inference.idx;
+    this.lastToolIdx = tool.idx;
+    this.lastExecutionIdx = inference.origin.executionIdx;
+    this.anchoredSteps.add(inference.idx);
+
+    if (!inference.counts?.present) {
+      if (contextTokens) this.boundOccupancy.set(inference.idx, contextTokens);
+      return unknown("witnessed inference has no decodable counters");
+    }
+    const mismatch = inference.counts.totalTokens !== contextTokens;
+    const gap = inferences(rows).some(row => row.idx > previous && row.idx < inference.idx);
+    return finish(inference.counts,
+      [gap ? "additional inference rows are not attributed to this handoff" : null,
+        mismatch ? "step total differs from available ACP context occupancy" : null].filter(Boolean).join("; ") || null,
+      mismatch ? { contextTokens: { agyStep: inference.counts.totalTokens, acp: contextTokens ?? null } } : undefined);
   }
 
   terminal(usage: AcpPromptResult["usage"], contextTokens?: number): Counts {
-    const counts = acpUsage(usage);
-    if (!this.handoffs) return counts;
-    if (this.lost || !counts.present) return acpUsage(undefined);
-    for (const key of counters) counts[key] -= this.attributed[key];
-    if (counters.some(key => counts[key] < 0) || counts.reasoning > counts.output ||
-        !counts.totalTokens || (contextTokens !== undefined && counts.totalTokens < contextTokens))
-      return acpUsage(undefined);
-    return counts;
+    this.terminalObserved = true;
+    const acp = acpUsage(usage);
+    const rows = this.read();
+    const finish = (counts: Counts, reason: string | null, reconciliation?: UsageConfidence["reconciliation"],
+      basis?: UsageConfidence["basis"]) => this.observe("terminal", rows,
+      { ...counts, confidence: this.confidence(reason, { ...reconciliation, acpTerminal: rawTerminal(usage) }, basis) }, contextTokens, usage);
+    const unknown = (reason: string) => finish(acpUsage(undefined), reason);
+    if (!rows || this.baseline === undefined || this.lastToolIdx === undefined || !this.resolveUnanchored(rows)) {
+      const reason = !rows ? "step database unreadable" : "prompt or last handoff has no known step boundary";
+      return !this.handoffs && acp.present ? finish(acp, reason, undefined, "agy-acp-terminal") : unknown(reason);
+    }
+
+    const all = inferences(rows);
+    const tail = all.filter(row => row.idx > this.lastToolIdx!);
+    const validTail = validateWitnessedSlice(rows, tail, this.sessionId, this.lastExecutionIdx);
+    const latest = validTail ? tail.at(-1) : undefined;
+    if (!latest || rows.some(row => row.kind === "tool" && row.idx > latest.idx)) {
+      const reason = "no attributable terminal step interval";
+      return !this.handoffs && acp.present ? finish(acp, reason, undefined, "agy-acp-terminal") : unknown(reason);
+    }
+
+    // ACP terminal totals are cumulative. Preserve the DB episode even if the
+    // prompt-wide sum disagrees; never allocate a cumulative total to a suffix.
+    const readable = all.filter(row => row.counts?.present);
+    const total = sumRows(readable);
+    const unreadableOccupancy = all.reduce((n, row) => n + (row.counts?.present ? 0 : this.boundOccupancy.get(row.idx) ?? 0), 0);
+    const incomplete = all.some(row => !hasSessionOrigin(row, this.sessionId) ||
+      (!row.counts?.present && !this.boundOccupancy.has(row.idx)));
+    // Compare only what agy reported; an omitted counter is unknown, not 0.
+    const reported = counters.filter(key => !acp.missing?.includes(key));
+    const mismatchedCounters = !acp.present ||
+      (reported.includes("totalTokens") && total.totalTokens + unreadableOccupancy !== acp.totalTokens) ||
+      reported.some(key => unreadableOccupancy ? total[key] > acp[key] : total[key] !== acp[key]);
+    let previousExecution = this.lastExecutionIdx;
+    const gapAfterUnreadable = unreadableOccupancy && tail.some(row => {
+      const gap = previousExecution !== undefined && row.origin!.executionIdx !== previousExecution + 1;
+      previousExecution = row.origin!.executionIdx;
+      return gap;
+    });
+    const promptMismatch = incomplete || mismatchedCounters || gapAfterUnreadable;
+    const contextMismatch = contextTokens !== latest.counts!.totalTokens;
+    const reconciliation = promptMismatch || contextMismatch ? {
+      ...(promptMismatch ? { prompt: { agyStep: observedCounters(total),
+        acp: acp.present ? observedCounters(acp) : null, unreadableOccupancy } } : {}),
+      ...(contextMismatch ? { contextTokens: { agyStep: latest.counts!.totalTokens, acp: contextTokens ?? null } } : {}),
+    } : undefined;
+    const reason = [promptMismatch ? "step database and ACP prompt totals did not reconcile" : null,
+      contextMismatch ? "terminal step differs from available ACP context occupancy" : null].filter(Boolean).join("; ") || null;
+    // A terminal without input, output and total is not a whole-turn figure:
+    // the readable step database is, and the terminal stays in reconciliation.
+    const acpWhole = acp.present && !acp.notes?.length &&
+      !(["input", "output", "totalTokens"] as const).some(key => acp.missing?.includes(key));
+    if (!this.handoffs && acpWhole) return finish(acp, reason, reconciliation, "agy-acp-terminal");
+    return finish(sumRows(tail), reason, reconciliation);
   }
 }

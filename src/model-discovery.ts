@@ -29,7 +29,6 @@ import {
   type OfferedFamily,
 } from "./cli-catalog.js";
 import { catalogCachePath, privateWorkspace } from "./data-dir.js";
-import { linkHostLogin } from "./login.js";
 import {
   registerProcess,
   spawnAcpProbe,
@@ -99,8 +98,7 @@ export async function probeStartup(catalog: boolean, signal?: AbortSignal): Prom
   let image: boolean | undefined;
   const abort = () => { if (proc) void stopProcess(proc); };
   try {
-    // Only session/new needs authentication. Initialize is local.
-    if (catalog) await linkHostLogin();
+    // Only session/new needs authentication, from the tether's own agy home.
     signal?.throwIfAborted();
     const cwd = privateWorkspace("catalog");
     proc = spawnAcpProbe(cwd);

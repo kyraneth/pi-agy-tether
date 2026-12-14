@@ -1,0 +1,12 @@
+{
+  "source": "Dec 3 2026 Neon Pi journal. Text and rawStopReason are verbatim; ACP chunk boundaries and the raw usage payload were not retained. Pi recorded unavailable usage, totalTokens 0, and no other content.",
+  "text": "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 114h1m13s.\n",
+  "rawStopReason": "end_turn",
+  "resetIn": "114h1m13s",
+  "binarySource": "Antigravity CLI 1.5.24 static message strings and newline-warning format. These are reconstructed frames, not live quota calls.",
+  "binaryFrames": [
+    "\n⚠ You have exhausted your quota on this model.\n",
+    "\n⚠ Your AI credits balance is too low to continue.\n",
+    "\n⚠ Your organization's prepaid balance is insufficient. Contact your administrator to add funds.\n"
+  ]
+}

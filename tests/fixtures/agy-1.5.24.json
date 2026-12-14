@@ -1,0 +1,573 @@
+{
+  "source": "Antigravity CLI 1.5.24 production ACP; decoded read-only SQLite usage and witness fields, ACP occupancy and terminal counters; conversation ID replaced during replay. Clip and turn measurements come from gen_metadata.",
+  "version": "1.5.24",
+  "cases": {
+    "zero": {
+      "baselineIndex": 1,
+      "inferences": [
+        {
+          "idx": 3,
+          "sourceIdx": 3,
+          "execution": 1,
+          "counts": [
+            1609,
+            35,
+            0,
+            0,
+            31,
+            1644
+          ]
+        }
+      ],
+      "witnesses": [],
+      "used": [
+        1644
+      ],
+      "terminal": {
+        "inputTokens": 1609,
+        "outputTokens": 35,
+        "cachedReadTokens": 0,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 31,
+        "totalTokens": 1644
+      },
+      "expectedEpisodes": [
+        [
+          1609,
+          35,
+          0,
+          0,
+          31,
+          1644
+        ]
+      ]
+    },
+    "1": {
+      "baselineIndex": 3,
+      "inferences": [
+        {
+          "idx": 5,
+          "sourceIdx": 5,
+          "execution": 2,
+          "counts": [
+            1795,
+            118,
+            0,
+            0,
+            50,
+            1913
+          ]
+        },
+        {
+          "idx": 7,
+          "sourceIdx": 7,
+          "execution": 3,
+          "counts": [
+            1947,
+            58,
+            0,
+            0,
+            50,
+            2005
+          ]
+        }
+      ],
+      "witnesses": [
+        {
+          "toolCallId": "call_17584908687848147480",
+          "toolName": "mcp_pi_read",
+          "used": 1913,
+          "inferenceIndex": 5,
+          "toolIndex": 6,
+          "sourceIdx": 6,
+          "execution": 2
+        }
+      ],
+      "used": [
+        1913,
+        2005
+      ],
+      "terminal": {
+        "inputTokens": 3742,
+        "outputTokens": 176,
+        "cachedReadTokens": 0,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 100,
+        "totalTokens": 3918
+      },
+      "expectedEpisodes": [
+        [
+          1795,
+          118,
+          0,
+          0,
+          50,
+          1913
+        ],
+        [
+          1947,
+          58,
+          0,
+          0,
+          50,
+          2005
+        ]
+      ]
+    },
+    "2": {
+      "baselineIndex": 7,
+      "inferences": [
+        {
+          "idx": 9,
+          "sourceIdx": 9,
+          "execution": 4,
+          "counts": [
+            2156,
+            118,
+            0,
+            0,
+            50,
+            2274
+          ]
+        },
+        {
+          "idx": 11,
+          "sourceIdx": 11,
+          "execution": 5,
+          "counts": [
+            2343,
+            198,
+            0,
+            0,
+            130,
+            2541
+          ]
+        },
+        {
+          "idx": 13,
+          "sourceIdx": 13,
+          "execution": 6,
+          "counts": [
+            2575,
+            65,
+            0,
+            0,
+            49,
+            2640
+          ]
+        }
+      ],
+      "witnesses": [
+        {
+          "toolCallId": "call_12601414275099141535",
+          "toolName": "mcp_pi_read",
+          "used": 2274,
+          "inferenceIndex": 9,
+          "toolIndex": 10,
+          "sourceIdx": 10,
+          "execution": 4
+        },
+        {
+          "toolCallId": "call_12086872936300531025",
+          "toolName": "mcp_pi_read",
+          "used": 2541,
+          "inferenceIndex": 11,
+          "toolIndex": 12,
+          "sourceIdx": 12,
+          "execution": 5
+        }
+      ],
+      "used": [
+        2274,
+        2541,
+        2640
+      ],
+      "terminal": {
+        "inputTokens": 7074,
+        "outputTokens": 381,
+        "cachedReadTokens": 0,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 229,
+        "totalTokens": 7455
+      },
+      "expectedEpisodes": [
+        [
+          2156,
+          118,
+          0,
+          0,
+          50,
+          2274
+        ],
+        [
+          2343,
+          198,
+          0,
+          0,
+          130,
+          2541
+        ],
+        [
+          2575,
+          65,
+          0,
+          0,
+          49,
+          2640
+        ]
+      ]
+    },
+    "3": {
+      "baselineIndex": 13,
+      "inferences": [
+        {
+          "idx": 15,
+          "sourceIdx": 15,
+          "execution": 7,
+          "counts": [
+            2265,
+            118,
+            526,
+            0,
+            50,
+            2909
+          ]
+        },
+        {
+          "idx": 17,
+          "sourceIdx": 17,
+          "execution": 8,
+          "counts": [
+            2237,
+            110,
+            742,
+            0,
+            42,
+            3089
+          ]
+        },
+        {
+          "idx": 19,
+          "sourceIdx": 19,
+          "execution": 9,
+          "counts": [
+            2228,
+            110,
+            930,
+            0,
+            42,
+            3268
+          ]
+        },
+        {
+          "idx": 21,
+          "sourceIdx": 21,
+          "execution": 10,
+          "counts": [
+            2193,
+            61,
+            1109,
+            0,
+            36,
+            3363
+          ]
+        }
+      ],
+      "witnesses": [
+        {
+          "toolCallId": "call_333216306321949875",
+          "toolName": "mcp_pi_read",
+          "used": 2909,
+          "inferenceIndex": 15,
+          "toolIndex": 16,
+          "sourceIdx": 16,
+          "execution": 7
+        },
+        {
+          "toolCallId": "call_6246766698539764070",
+          "toolName": "mcp_pi_read",
+          "used": 3089,
+          "inferenceIndex": 17,
+          "toolIndex": 18,
+          "sourceIdx": 18,
+          "execution": 8
+        },
+        {
+          "toolCallId": "call_15856333590899703604",
+          "toolName": "mcp_pi_read",
+          "used": 3268,
+          "inferenceIndex": 19,
+          "toolIndex": 20,
+          "sourceIdx": 20,
+          "execution": 9
+        }
+      ],
+      "used": [
+        2909,
+        3089,
+        3268,
+        3363
+      ],
+      "terminal": {
+        "inputTokens": 8923,
+        "outputTokens": 399,
+        "cachedReadTokens": 3307,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 170,
+        "totalTokens": 12629
+      },
+      "expectedEpisodes": [
+        [
+          2265,
+          118,
+          526,
+          0,
+          50,
+          2909
+        ],
+        [
+          2237,
+          110,
+          742,
+          0,
+          42,
+          3089
+        ],
+        [
+          2228,
+          110,
+          930,
+          0,
+          42,
+          3268
+        ],
+        [
+          2193,
+          61,
+          1109,
+          0,
+          36,
+          3363
+        ]
+      ]
+    },
+    "parallel3": {
+      "baselineIndex": 21,
+      "inferences": [
+        {
+          "idx": 23,
+          "sourceIdx": 23,
+          "execution": 11,
+          "counts": [
+            2326,
+            340,
+            1253,
+            0,
+            138,
+            3919
+          ]
+        },
+        {
+          "idx": 27,
+          "sourceIdx": 27,
+          "execution": 12,
+          "counts": [
+            2472,
+            58,
+            1530,
+            0,
+            35,
+            4060
+          ]
+        }
+      ],
+      "witnesses": [
+        {
+          "toolCallId": "call_16092400776628343987",
+          "toolName": "mcp_pi_read",
+          "used": 3919,
+          "inferenceIndex": 23,
+          "toolIndex": 24,
+          "sourceIdx": 24,
+          "execution": 11
+        },
+        {
+          "toolCallId": "call_16092400776628342828",
+          "toolName": "mcp_pi_read",
+          "used": null,
+          "inferenceIndex": 23,
+          "toolIndex": 25,
+          "sourceIdx": 25,
+          "execution": 11
+        },
+        {
+          "toolCallId": "call_16092400776628345765",
+          "toolName": "mcp_pi_read",
+          "used": null,
+          "inferenceIndex": 23,
+          "toolIndex": 26,
+          "sourceIdx": 26,
+          "execution": 11
+        }
+      ],
+      "used": [
+        3919,
+        4060
+      ],
+      "terminal": {
+        "inputTokens": 4798,
+        "outputTokens": 398,
+        "cachedReadTokens": 2783,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 173,
+        "totalTokens": 7979
+      },
+      "expectedEpisodes": [
+        [
+          2326,
+          340,
+          1253,
+          0,
+          138,
+          3919
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          2472,
+          58,
+          1530,
+          0,
+          35,
+          4060
+        ]
+      ]
+    },
+    "search": {
+      "baselineIndex": 27,
+      "inferences": [
+        {
+          "idx": 29,
+          "sourceIdx": 29,
+          "execution": 13,
+          "counts": [
+            2216,
+            118,
+            1953,
+            0,
+            93,
+            4287
+          ]
+        },
+        {
+          "idx": 31,
+          "sourceIdx": 31,
+          "execution": 14,
+          "counts": [
+            2869,
+            72,
+            2120,
+            0,
+            27,
+            5061
+          ]
+        }
+      ],
+      "witnesses": [],
+      "used": [
+        4287,
+        5061
+      ],
+      "terminal": {
+        "inputTokens": 5085,
+        "outputTokens": 190,
+        "cachedReadTokens": 4073,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 120,
+        "totalTokens": 9348
+      },
+      "expectedEpisodes": [
+        [
+          5085,
+          190,
+          4073,
+          0,
+          120,
+          9348
+        ]
+      ]
+    }
+  },
+  "clip": [
+    {
+      "rawBytes": 10162,
+      "timestampBytes": 0,
+      "renderedBytes": 10162,
+      "marker": null
+    },
+    {
+      "rawBytes": 10163,
+      "timestampBytes": 0,
+      "renderedBytes": 10163,
+      "marker": null
+    },
+    {
+      "rawBytes": 10240,
+      "timestampBytes": 0,
+      "renderedBytes": 10240,
+      "marker": null
+    },
+    {
+      "rawBytes": 10241,
+      "timestampBytes": 0,
+      "renderedBytes": 10238,
+      "marker": "<truncated 369 of 10241 bytes from the middle of the output>"
+    },
+    {
+      "rawBytes": 30035,
+      "timestampBytes": 0,
+      "renderedBytes": 10239,
+      "marker": "<truncated 20165 of 30035 bytes from the middle of the output>"
+    }
+  ],
+  "turn": [
+    {
+      "target": 192000,
+      "textBytes": 191870,
+      "reply": "TAIL-192000-END",
+      "framingBytes": 130,
+      "retainedBytes": 192000,
+      "truncatedBytes": 0
+    },
+    {
+      "target": 192001,
+      "textBytes": 191871,
+      "reply": "TAIL-192001-END",
+      "framingBytes": 130,
+      "retainedBytes": 192000,
+      "truncatedBytes": 1
+    },
+    {
+      "target": 192500,
+      "textBytes": 192370,
+      "reply": "NOT_FOUND",
+      "framingBytes": 130,
+      "retainedBytes": 192000,
+      "truncatedBytes": 500
+    }
+  ]
+}

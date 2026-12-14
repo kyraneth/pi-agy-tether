@@ -2,9 +2,29 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Input, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { createInterface } from "node:readline";
 import { privateWorkspace } from "./data-dir.js";
-import { spawnAgyLogin, registerProcess, stopProcess } from "./process-manager.js";
+import { loginArgs, preparePrivateConfig, spawnAgyLogin, registerProcess, stopProcess } from "./process-manager.js";
 
-const terminalCommand = "agy acp --login";
+/**
+ * The terminal equivalent of /agy-login: the official sign-in aimed at the
+ * tether's own agy home. A bare `agy acp --login` would sign in the user's own
+ * ~/.gemini installation instead and leave the tether signed out.
+ */
+export function terminalLoginCommand(args?: readonly string[]): string {
+  // Never hand out a command for a home the tether itself would refuse, and
+  // have the strict settings file in place before agy first runs there.
+  if (!args) {
+    preparePrivateConfig();
+    args = loginArgs();
+  }
+  const quote = (arg: string) => /^[A-Za-z0-9_./:=@%+-]+$/.test(arg) ? arg
+    : process.platform === "win32" ? `"${arg.replaceAll('"', '\\"')}"`
+    : `'${arg.replaceAll("'", "'\\''")}'`;
+  return ["agy", ...args].map(quote).join(" ");
+}
+
+function failureDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 /** Render only Google's authorization link, not arbitrary child output. */
 function authorizationUrl(line: string): string | undefined {
@@ -22,7 +42,13 @@ export function registerLoginCommand(
     description: "Sign in with Google using the official agy terminal login",
     async handler(args, ctx) {
       if (!ctx.hasUI) {
-        ctx.ui.notify(`Run \`${terminalCommand}\` in an interactive terminal.`, "info");
+        let message: string;
+        try {
+          message = `Run \`${terminalLoginCommand()}\` in an interactive terminal to sign in the tether's agy home.`;
+        } catch (error) {
+          message = `Cannot prepare agy sign-in: ${failureDetail(error)}`;
+        }
+        ctx.ui.notify(message, "info");
         return;
       }
       if (args.trim() || !ctx.isIdle()) {
@@ -57,6 +83,14 @@ export function registerLoginCommand(
           });
           child.once("close", async code => {
             lines.close();
+            // Settle the dialog exactly once, whatever fails while preparing the message.
+            const failed = () => {
+              try {
+                return `agy sign-in did not complete. To see the official diagnostic, run \`${terminalLoginCommand()}\` in a terminal.`;
+              } catch (error) {
+                return `agy sign-in did not complete, and the tether cannot prepare a terminal sign-in: ${failureDetail(error)}`;
+              }
+            };
             if (!signal.aborted && code === 0) {
               vendorSucceeded = true;
               url = undefined;
@@ -70,7 +104,7 @@ export function registerLoginCommand(
             done(vendorSucceeded
               ? "agy finished sign-in, but the account/catalog check did not complete."
               : signal.aborted ? "agy sign-in cancelled."
-              : `agy sign-in did not complete. To see the official diagnostic, run \`${terminalCommand}\` in a terminal.`);
+              : failed());
           });
           input.onSubmit = value => {
             const code = value.trim();
@@ -100,9 +134,9 @@ export function registerLoginCommand(
             },
           };
         }, { blocked: { kind: "auth", message: "Google sign-in for agy" } });
-      } catch {
+      } catch (error) {
         controller.abort();
-        message = `Cannot start agy sign-in. Run \`${terminalCommand}\` in a terminal with the official CLI.`;
+        message = `Cannot start agy sign-in: ${failureDetail(error)}`;
       }
       ctx.ui.notify(message, "info");
     },

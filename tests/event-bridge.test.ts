@@ -18,7 +18,7 @@ describe("acpUsage", () => {
   it("removes the cached component from Pi's input count", () => {
     // ACP inputTokens already includes cache reads and writes.
     expect(
-      acpUsage({ inputTokens: 1000, outputTokens: 50, cachedReadTokens: 800, cachedWriteTokens: 100 }),
+      acpUsage({ inputTokens: 1000, outputTokens: 50, cachedReadTokens: 800, cachedWriteTokens: 100, totalTokens: 1050 }),
     ).toMatchObject({ input: 100, output: 50, cacheRead: 800, cacheWrite: 100, totalTokens: 1050, present: true });
   });
 
@@ -33,14 +33,25 @@ describe("acpUsage", () => {
   });
 
   it("counts thoughts as output and reports them as reasoning", () => {
-    expect(acpUsage({ inputTokens: 10, outputTokens: 5, thoughtTokens: 7 })).toMatchObject({
+    expect(acpUsage({ inputTokens: 10, outputTokens: 5, thoughtTokens: 7, totalTokens: 22 })).toMatchObject({
       output: 12,
       reasoning: 7,
     });
   });
 
   it("never reports negative input", () => {
-    expect(acpUsage({ inputTokens: 10, cachedReadTokens: 20 }).input).toBe(0);
+    expect(acpUsage({ inputTokens: 10, outputTokens: 0, cachedReadTokens: 20, totalTokens: 10 }).input).toBe(0);
+  });
+
+  it("keeps input and output as sent when agy sends no total, and says the convention is unknown", () => {
+    const usage = acpUsage({ inputTokens: 10, outputTokens: 5, cachedReadTokens: 3, thoughtTokens: 2 });
+    expect(usage).toMatchObject({ input: 10, output: 5, cacheRead: 3, reasoning: 2, present: true });
+    expect(usage.missing).toEqual(["cacheWrite", "totalTokens"]);
+    expect(usage.notes).toEqual([expect.stringMatching(/no total.*kept as sent/)]);
+    // The same counters with a total keep the verified arithmetic.
+    expect(acpUsage({ inputTokens: 10, outputTokens: 5, cachedReadTokens: 3, thoughtTokens: 2, totalTokens: 18 }))
+      .toMatchObject({ input: 10, output: 5, totalTokens: 18 });
+    expect(acpUsage({ inputTokens: 10, outputTokens: 5, cachedReadTokens: 3, thoughtTokens: 2, totalTokens: 18 }).notes).toBeUndefined();
   });
 
   it("marks absent usage as not present", () => {
@@ -111,12 +122,71 @@ describe("createEventBridge", () => {
     expect(bridge.getOutput().rawStopReason).toBe("end_turn");
   });
 
+  it("journals counters agy did not send as not reported, never as 0", () => {
+    expect(acpUsage({ inputTokens: 10, outputTokens: 5 }).missing).toEqual(["cacheRead", "cacheWrite", "reasoning", "totalTokens"]);
+    expect(acpUsage({ inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 15 }).missing)
+      .toBeUndefined();
+    const bridge = createEventBridge(fakeStream() as any, model);
+    bridge.handleUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } });
+    bridge.applyResult({ stopReason: "end_turn", usage: { inputTokens: 1445, outputTokens: 6, cachedReadTokens: 0 } });
+    const usage = bridge.getOutput().usage as any;
+    // Sent as 0 stays 0; absent is null and flagged.
+    expect(usage).toMatchObject({ availability: "reported", input: 1445, output: 6, cacheRead: 0, cacheWrite: null, reasoning: null });
+    expect(usage.transport.reason).toMatch(/not reported/);
+  });
+
+  it("converts only when the total proves the convention; a missing input or output keeps the other as sent", () => {
+    const full = { inputTokens: 10, outputTokens: 5, cachedReadTokens: 3, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 18 };
+    expect(acpUsage(full)).toMatchObject({ input: 10, output: 5, totalTokens: 18 });
+    expect(acpUsage(full).notes).toBeUndefined();
+    const { outputTokens: _o, ...noOutput } = full;
+    expect(acpUsage(noOutput)).toMatchObject({ input: 10, cacheRead: 3, reasoning: 2, totalTokens: 18, missing: ["output"] });
+    expect(acpUsage(noOutput).notes).toEqual([expect.stringMatching(/kept as sent/)]);
+    const { inputTokens: _i, ...noInput } = full;
+    expect(acpUsage(noInput)).toMatchObject({ output: 5, cacheRead: 3, reasoning: 2, totalTokens: 18, missing: ["input"] });
+    // A missing operand counted as 0 can match a total by coincidence; that is not evidence.
+    expect(acpUsage({ inputTokens: 16, cachedReadTokens: 3, thoughtTokens: 2, totalTokens: 18 }))
+      .toMatchObject({ input: 16, missing: ["output", "cacheWrite"], notes: [expect.stringMatching(/kept as sent/)] });
+    expect(acpUsage({ outputTokens: 16, cachedReadTokens: 3, thoughtTokens: 2, totalTokens: 18 }))
+      .toMatchObject({ output: 16, missing: ["input", "cacheWrite"], notes: [expect.stringMatching(/kept as sent/)] });
+    // Both conventions fit when nonzero cache equals thoughts, with different splits: no evidence.
+    expect(acpUsage({ inputTokens: 10, outputTokens: 5, cachedReadTokens: 3, cachedWriteTokens: 0, thoughtTokens: 3, totalTokens: 18 }))
+      .toMatchObject({ input: 10, output: 5, notes: [expect.stringMatching(/kept as sent/)] });
+    // A zero/zero tie gives the same split either way.
+    const zeros = acpUsage({ inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 15 });
+    expect(zeros).toMatchObject({ input: 10, output: 5 });
+    expect(zeros.notes).toBeUndefined();
+    // A total that matches neither convention is not evidence for either.
+    expect(acpUsage({ ...full, totalTokens: 99 })).toMatchObject({ input: 10, output: 5, notes: [expect.stringMatching(/kept as sent/)] });
+  });
+
+  it("leaves the price unavailable when agy reported no priced counter", () => {
+    for (const usage of [{ totalTokens: 88 }, { thoughtTokens: 2 }]) {
+      const bridge = createEventBridge(fakeStream() as any, model);
+      bridge.handleUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } });
+      bridge.applyResult({ stopReason: "end_turn", usage });
+      expect((bridge.getOutput().usage as any).cost.total, JSON.stringify(usage)).toBeNull();
+    }
+  });
+
+  it("labels a price computed with unreported counters as a partial estimate", () => {
+    const priced = (usage: object) => {
+      const bridge = createEventBridge(fakeStream() as any, model);
+      bridge.handleUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } });
+      bridge.applyResult({ stopReason: "end_turn", usage });
+      return bridge.getOutput().usage as any;
+    };
+    expect(priced({ inputTokens: 1445, outputTokens: 6, totalTokens: 1451 }).transport.reason).toMatch(/price is a partial estimate/);
+    expect(priced({ inputTokens: 1445, outputTokens: 6, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 1451 }).transport.reason ?? "")
+      .not.toMatch(/partial estimate/);
+  });
+
   it("applies usage and stop reason to the assistant message", () => {
     const bridge = createEventBridge(fakeStream() as any, model);
     bridge.handleUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } });
     bridge.applyResult({
       stopReason: "max_tokens",
-      usage: { inputTokens: 1445, outputTokens: 6, thoughtTokens: 4 },
+      usage: { inputTokens: 1445, outputTokens: 6, thoughtTokens: 4, totalTokens: 1455 },
     });
     const output = bridge.getOutput();
     expect(output.stopReason).toBe("length");
@@ -175,7 +245,7 @@ describe("createEventBridge", () => {
       totalTokens: 31_882,
     });
     expect(usage.cost.total).toBeCloseTo((7061 * 2 + 247 * 10 + 87891 * 0.1) / 1e6, 14);
-    expect(usage.cost).toMatchObject({ basis: "API-equivalent", totalFromProvider: false });
+    expect(usage.cost).toMatchObject({ basis: "list-price-estimate", totalFromProvider: false });
   });
 
   it("does not invent a price for unlisted models", () => {

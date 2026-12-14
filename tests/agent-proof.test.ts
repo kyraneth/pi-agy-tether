@@ -9,15 +9,18 @@ import { CliProcess, retireAllCliProcesses, takeParkedCliProcess } from "../src/
 import { FALLBACK_FAMILIES, familyRow, setAgyCatalog } from "../src/cli-catalog.js";
 import { agentProofPath, appDataDir } from "../src/data-dir.js";
 import { encode } from "jpeg-js";
-import { generateImage, imageArtifactRoot } from "../src/image-tool.js";
+import { generateImage, imageArtifactRoot, registerImageTool } from "../src/image-tool.js";
 import { historyHash } from "../src/pi-context.js";
 import { streamViaAcp } from "../src/provider.js";
 import { startHandoffBroker, stopHandoffBroker } from "../src/handoff-broker.js";
 import { spawnAgy } from "../src/process-manager.js";
+import { cliStatus } from "../src/cli-status.js";
 import { watchAgyMemory } from "../src/agy-memory.js";
 import type { PromptBlock } from "../src/pi-context.js";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
+import capacity from "./fixtures/agy-capacity-notices.json";
+import quota from "./fixtures/agy-quota-notice.json";
 
-vi.mock("../src/login.js", () => ({ linkHostLogin: async () => undefined }));
 vi.mock("../src/agy-memory.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/agy-memory.js")>(),
   watchAgyMemory: vi.fn(),
@@ -44,6 +47,9 @@ let live: CliProcess[];
 let onStage: (() => void) | undefined;
 let blockRealPrompt: boolean;
 let stageFault: "refusal" | "cancelled" | "rpc" | undefined;
+type PromptReply = (update: (update: object) => void, end: (result?: object) => void) => void;
+let promptReply: PromptReply | undefined;
+let hiddenReply: ((kind: "marker" | "staged", normalText: string) => PromptReply | undefined) | undefined;
 let permissions: object[];
 let cancels: number;
 let killOnPrompt: boolean;
@@ -52,8 +58,9 @@ let imageArgsSeen: any[];
 let searchQueries: boolean;
 const tinyJpeg = encode({ data: Buffer.alloc(2 * 3 * 4), width: 2, height: 3 }).data;
 
+const FAKE_SESSION = "0fa4e5e5-0000-4000-8000-00000000fa4e";
 function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawnAgy> {
-  const loadedRecipe = readFileSync(recipePath(input.agentName), "utf8");
+  const loadedRecipe = readFileSync(recipePath(input.cwd, input.agentName), "utf8");
   recipe = loadedRecipe;
   const proc = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
@@ -73,7 +80,7 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
     else if (method === "session/new") {
       sessionNewParams.push(params);
       if (outcome === "fallback-on-open") writeFileSync(input.logFile, fallbackLine);
-      frame({ id, result: { sessionId: "fake", configOptions: configOptions() } });
+      frame({ id, result: { sessionId: FAKE_SESSION, configOptions: configOptions() } });
     } else if (method === "session/prompt") {
       prompts.push(params.prompt);
       const isMarker = params.prompt.some((b: PromptBlock) => b.type === "text" && b.text === markerPrompt[0].text);
@@ -82,12 +89,23 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
         return;
       }
       if (!isMarker && searchQueries) {
-        const update = (update: object) => frame({ method: "session/update", params: { sessionId: "fake", update } });
+        const update = (update: object) => frame({ method: "session/update", params: { sessionId: FAKE_SESSION, update } });
         for (const id of ["search-1", "search-2"]) {
           update({sessionUpdate: "tool_call", name: "search_web", toolCallId: id, status: "in_progress", rawInput: {query: "official release", domain: "example.com"}});
           if (blockRealPrompt) return;
           update({sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", rawOutput: "not for Pi"});
         }
+      }
+      const staged = params.prompt.some((b: PromptBlock) => b.type === "text" && b.text.includes("More context follows before the final request"));
+      const reply = isMarker
+        ? hiddenReply?.("marker", loadedRecipe.match(/Tether session marker: (\w+)/)![1]!)
+        : staged ? hiddenReply?.("staged", "STAGED ACK") : promptReply;
+      if (reply) {
+        reply(
+          update => frame({ method: "session/update", params: { sessionId: FAKE_SESSION, update } }),
+          (result = { stopReason: "end_turn" }) => frame({ id, result }),
+        );
+        return;
       }
       if (!isMarker && blockRealPrompt) return;
       if (!isMarker && outcome === "fallback-on-prompt") writeFileSync(input.logFile, fallbackLine);
@@ -95,7 +113,7 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
       if (imagePrompt) {
         const args = JSON.parse(imagePrompt.slice("Call generate_image with these arguments: ".length));
         imageArgsSeen.push({ args, references: args.ImagePaths?.map((path: string) => readFileSync(path)) });
-        const update = (update: object) => frame({ method: "session/update", params: { sessionId: "fake", update } });
+        const update = (update: object) => frame({ method: "session/update", params: { sessionId: FAKE_SESSION, update } });
         if (imageFault === "ambiguous") { frame({ id, error: { message: "connection lost" } }); return; }
         if (imageFault === "auth_or_consent" || imageFault === "quota" || imageFault === "refusal") {
           const text = {auth_or_consent: "Please sign in first", quota: "Image quota exceeded", refusal: "Image blocked by safety policy"}[imageFault];
@@ -103,7 +121,7 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
         } else {
           if (imageFault === "foreign_path") args.ImagePaths = ["/private/reference.jpg"];
           update({ sessionUpdate: "tool_call", toolCallId: "image-1", name: "generate_image", rawInput: args, status: "in_progress" });
-          const brain = join(appDataDir(), "brain", "fake");
+          const brain = join(appDataDir(), "brain", FAKE_SESSION);
           mkdirSync(brain, { recursive: true });
           if (imageFault !== "missing") writeFileSync(join(brain, `${args.ImageName}_123.jpg`), imageFault === "bad_jpeg" ? Buffer.from([0xff, 0xd8, 0xff, 0xd9]) : tinyJpeg);
           update({ sessionUpdate: "tool_call_update", toolCallId: "image-1", name: "generate_image", rawInput: args, status: "completed" });
@@ -111,9 +129,8 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
         frame({ id, result: { stopReason: "end_turn" } });
         return;
       }
-      const staged = params.prompt.some((b: PromptBlock) => b.type === "text" && b.text.includes("More context follows before the final request"));
       if (staged) {
-        frame({ id: "permission", method: "session/request_permission", params: { sessionId: "fake", toolCall: { title: "MCP Tool" } } });
+        frame({ id: "permission", method: "session/request_permission", params: { sessionId: FAKE_SESSION, toolCall: { title: "MCP Tool" } } });
         onStage?.();
         if (stageFault === "rpc") { frame({ id, error: { message: "stage rejected" } }); return; }
       }
@@ -159,6 +176,8 @@ beforeEach(() => {
   onStage = undefined;
   blockRealPrompt = false;
   stageFault = undefined;
+  promptReply = undefined;
+  hiddenReply = undefined;
   permissions = [];
   cancels = 0;
   killOnPrompt = false;
@@ -187,6 +206,17 @@ it("opens a custom-agent session using only documented ACP parameters", async ()
 });
 
 describe("native image tool over ACP", () => {
+  it("records the agy conversation behind each image call in Pi's journal, ids only", async () => {
+    let tool: any;
+    const entries: [string, unknown][] = [];
+    registerImageTool({ registerTool: (t: any) => { tool = t; }, appendEntry: (type: string, data: unknown) => entries.push([type, data]) } as any);
+    const ctx = { model: { provider: "pi-agy-tether", id: hydrogen }, sessionManager: { getSessionId: () => "pi-image" } };
+    const result = await tool.execute("call", { prompt: "A white image", aspectRatio: "1:1" }, undefined, undefined, ctx);
+    expect(result.isError).not.toBe(true);
+    expect(entries).toEqual([["pi-agy-tether:conversation",
+      { piSessionId: "pi-image", conversationId: FAKE_SESSION, agyVersion: expect.any(String), timestamp: expect.any(String) }]]);
+  });
+
   it("copies a verified JPEG with the image block and edits only staged reference bytes", async () => {
     const created = await generateImage({ prompt: "A white image", aspectRatio: "1:1" }, "pi-1", hydrogen);
     expect(created.info).toMatchObject({ mimeType: "image/jpeg", model: hydrogen, imageModel: null, width: 2, height: 3, size: tinyJpeg.length });
@@ -275,6 +305,297 @@ describe("opt-in native search over ACP", () => {
   });
 });
 
+describe("recorded agy capacity notices over ACP", () => {
+  const model = { id: hydrogen, provider: "pi-agy-tether" } as any;
+  const user = { role: "user", content: "Check the fixture." };
+  const textChunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  const chunks = (text: string) => (update: (update: object) => void) => {
+    // The journal coalesces updates. Replay it split across arbitrary ACP frames.
+    for (const character of text) update(textChunk(character));
+  };
+  const answer = (text: string, result?: object): NonNullable<typeof promptReply> => (update, end) => {
+    chunks(text)(update);
+    end(result);
+  };
+  const run = (messages: any[] = [user], notify = vi.fn()) => streamViaAcp(model, { messages }, {
+    cwd, reasoning: "high", sessionId: "capacity", notify,
+  });
+
+  it.each(["reply", "marker", "staged"] as const)("reports the recorded quota exhaustion as a non-retryable Pi error (%s)", async phase => {
+    version = "1.5.24";
+    const reply = answer(quota.text, { stopReason: quota.rawStopReason });
+    if (phase === "reply") promptReply = reply;
+    else hiddenReply = kind => kind === phase ? reply : undefined;
+    const stream = run(phase === "staged" ? history : [user]);
+    const events = [];
+    for await (const event of stream) events.push(event.type);
+    expect(events).toEqual(["error"]);
+    const result = await stream.result();
+    expect(result).toMatchObject({
+      stopReason: "error", rawStopReason: quota.rawStopReason, content: [],
+      errorMessage: `agy [quota-exhausted]: ${quota.text.trim().slice(2)}`,
+      diagnostics: [{ type: "quota-exhausted", details: { resetIn: quota.resetIn, retryable: false } }],
+      usage: { input: null, output: null, totalTokens: 0, availability: "unavailable" },
+    });
+    expect(isRetryableAssistantError(result)).toBe(false);
+    expect(prompts).toHaveLength(phase === "marker" ? 1 : 2);
+    expect(takeParkedCliProcess("capacity")).toBeUndefined();
+    expect(readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8")).toContain(quota.text.trim());
+  });
+
+  it.each([
+    ["503 then quota", capacity.recovered + quota.text],
+    ["quota then 503", quota.text + capacity.recovered],
+    ["quota then quota", quota.text + quota.binaryFrames[0]],
+    ["quota then 404", quota.text + capacity.final.slice(capacity.final.lastIndexOf("\n⚠ NOT_FOUND"))],
+  ])("fails without retry on a notice-only sequence: %s", async (_label, payload) => {
+    version = "1.5.24";
+    promptReply = answer(payload);
+    const result = await run().result();
+    expect(result).toMatchObject({ stopReason: "error", content: [], errorMessage: /\[quota-exhausted\]/,
+      diagnostics: [{ type: "quota-exhausted", details: { resetIn: quota.resetIn } }],
+    });
+    expect(isRetryableAssistantError(result)).toBe(false);
+    expect(cliStatus().lastRetirement).toEqual(["agy_quota_exhausted"]);
+  });
+
+  it.each(quota.binaryFrames)("recognizes the exact agy 1.5.24 binary frame %j", async text => {
+    version = "1.5.24";
+    promptReply = answer(text);
+    const result = await run().result();
+    expect(result).toMatchObject({ stopReason: "error", content: [], errorMessage: `agy [quota-exhausted]: ${text.trim().slice(2)}`,
+      diagnostics: [{ type: "quota-exhausted", details: { retryable: false } }],
+    });
+    expect(isRetryableAssistantError(result)).toBe(false);
+  });
+
+  it.each(["500ms", "2d3h4m5s"])("keeps the complete reset duration %s", async resetIn => {
+    version = "1.5.24";
+    promptReply = answer(quota.text.replace(quota.resetIn, resetIn));
+    const result = await run().result();
+    expect(result).toMatchObject({ stopReason: "error", diagnostics: [{ type: "quota-exhausted", details: { resetIn } }] });
+    expect(isRetryableAssistantError(result)).toBe(false);
+  });
+
+  it.each(["quota", "answer", "witnessed quote"] as const)("uses terminal-episode generation after a warm tool handoff: %s", async scenario => {
+    version = "1.5.24";
+    const text = scenario === "answer" ? quota.text + "This is the tool output, quoted verbatim above." : quota.text;
+    let answerTool!: () => void;
+    promptReply = (update, end) => {
+      answerTool = () => answer(text, { stopReason: "end_turn", usage: { inputTokens: 500, outputTokens: 25, totalTokens: 525 } })(update, end);
+    };
+    const send = CliProcess.prototype.sendPrompt;
+    const respond = vi.fn(() => queueMicrotask(answerTool));
+    const spy = vi.spyOn(CliProcess.prototype, "sendPrompt").mockImplementation(function (this: CliProcess, blocks) {
+      send.call(this, blocks);
+      this.onHandoffCall({ name: "read", piCallId: "fixture-quota", arguments: {}, respond });
+    });
+    // The attribution owner has its own SQLite/ACP witness tests. Inject its
+    // verified terminal counts here only to check the provider uses them.
+    const verified = scenario === "witnessed quote" ? vi.spyOn(CliProcess.prototype, "terminalUsage").mockReturnValue({
+      input: 100, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 105, present: true,
+    }) : undefined;
+    try {
+      const call = await run().result();
+      expect(call.stopReason).toBe("toolUse");
+      const result = await run([user, call, { role: "toolResult", toolName: "read", toolCallId: "fixture-quota", content: [{ type: "text", text: quota.text }] }]).result();
+      expect(respond).toHaveBeenCalledExactlyOnceWith({ content: [{ type: "text", text: quota.text }] });
+      expect(prompts).toHaveLength(2); // no new vendor request after the tool
+      if (scenario === "quota") {
+        expect(result).toMatchObject({ stopReason: "error", content: [], diagnostics: [{ type: "quota-exhausted" }],
+          usage: { availability: "unavailable", totalTokens: 0 } });
+        expect(isRetryableAssistantError(result)).toBe(false);
+      } else {
+        expect(result).toMatchObject({ stopReason: "stop", content: [{ type: "text", text }] });
+      }
+    } finally { spy.mockRestore(); verified?.mockRestore(); }
+  });
+
+  it("does not require a measured build or reset time for the exact quota warning", async () => {
+    version = "2.0.0";
+    promptReply = answer(quota.text.replace(` Resets in ${quota.resetIn}.`, ""));
+    expect(await run().result()).toMatchObject({ stopReason: "error", diagnostics: [{
+      type: "quota-exhausted", details: { retryable: false },
+    }] });
+  });
+
+  it.each([
+    ["embedded quote", "Here is how agy reports quota exhaustion:" + quota.text, undefined],
+    ["leading quote", quota.text + "This is how agy reports quota exhaustion.", undefined],
+    ["generated verbatim quote", quota.text, { inputTokens: 10, outputTokens: 25, totalTokens: 35 }],
+    ["verbatim quote with separately reported thoughts", quota.text, { inputTokens: 10, outputTokens: 0, thoughtTokens: 8, totalTokens: 10 }],
+    ["leading consecutive quotes", quota.text + capacity.recovered + "Those are examples.", undefined],
+    ["leading quote then an incomplete frame", quota.text + "\n⚠ API error (attempt", undefined],
+  ] as const)("preserves reply text verbatim for a %s", async (_label, text, usage) => {
+    version = "1.5.24";
+    promptReply = answer(text, { stopReason: "end_turn", usage });
+    expect(await run().result()).toMatchObject({ stopReason: "stop", content: [{ type: "text", text }] });
+  });
+
+  it.each([
+    ["input only", { inputTokens: 123 }, { input: 123, output: null, totalTokens: null }],
+    ["output only", { outputTokens: 7 }, { input: null, output: 7, totalTokens: null }],
+    ["total only", { totalTokens: 88 }, { input: null, output: null, totalTokens: 88 }],
+    ["explicit zeros", { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 0 },
+      { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 }],
+    ["no output, with cache and thoughts", { inputTokens: 10, cachedReadTokens: 3, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 18 },
+      { input: 10, output: null, cacheRead: 3, cacheWrite: 0, reasoning: 2, totalTokens: 18 }],
+    ["no input, with cache and thoughts", { outputTokens: 5, cachedReadTokens: 3, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 18 },
+      { input: null, output: 5, cacheRead: 3, cacheWrite: 0, reasoning: 2, totalTokens: 18 }],
+  ] as const)("keeps each counter agy reported on a partial terminal (%s), and an explicit 0 as 0", async (_label, usage, expected) => {
+    version = "1.5.30";
+    promptReply = answer("partial", { stopReason: "end_turn", usage });
+    const result = await run().result();
+    expect(result.stopReason).toBe("stop");
+    const { totalTokens, ...counters } = expected as Record<string, number | null>;
+    expect(result.usage).toMatchObject({ availability: "reported", ...counters, transport: { totalTokens, basis: "agy-acp-terminal" } });
+    for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const)
+      if (!(key in expected)) expect((result.usage as any)[key], key).toBeNull();
+  });
+
+  it("answers the turn and logs the conversation as unmapped when Pi's journal cannot record it", async () => {
+    const result = await streamViaAcp(model, { messages: [user] }, {
+      cwd, sessionId: "journal-failure",
+      recordConversation: () => { throw Object.assign(new Error("EISDIR: illegal operation on a directory, open '/private/path'"), { code: "EISDIR" }); },
+    }).result();
+    expect(result.stopReason).toBe("stop");
+    const log = readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8");
+    expect(log).toMatch(/did not record which agy conversation serves this Pi session \(error code EISDIR\); it stays in the tether home as unmapped/);
+    expect(log).not.toContain("/private/path");
+  });
+
+  it("keeps a terminal without a total as sent, flags it, and labels a partial price", async () => {
+    version = "1.5.30";
+    promptReply = answer("as sent", { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } });
+    const result = await run().result();
+    expect(result.usage).toMatchObject({ input: 10, output: 5, cacheRead: null, transport: { totalTokens: null } });
+    expect((result.usage as any).transport.reason).toMatch(/cacheRead, cacheWrite, reasoning, totalTokens not reported by agy; agy sent no total/);
+  });
+
+  it("keeps recovered retries out of streamed text and logs each occurrence without notifying", async () => {
+    version = "1.5.24";
+    const notify = vi.fn();
+    const usage = { inputTokens: 100, outputTokens: 2, totalTokens: 102 };
+    promptReply = answer(capacity.recovered.repeat(2) + "\nGround truth", { stopReason: "end_turn", usage });
+    const stream = run([user], notify);
+    const deltas = [];
+    for await (const event of stream) if (event.type === "text_delta") deltas.push(event.delta);
+    expect(deltas.join("")).toBe("\nGround truth");
+    expect(await stream.result()).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: "\nGround truth" }], usage: { input: 100, output: 2 } });
+    expect(notify).not.toHaveBeenCalled();
+    const log = readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8");
+    expect(log.split("No capacity available for model gemini-4-neon-high on the server")).toHaveLength(3);
+  });
+
+  it("turns the recorded 404 terminal into a plain error and retires the ACP session", async () => {
+    version = "1.5.24";
+    const first = await run().result();
+    promptReply = answer(capacity.final);
+    const failure = await run([user, first, { role: "user", content: "Spot the 404." }]).result();
+    expect(failure).toMatchObject({ stopReason: "error", rawStopReason: "end_turn", content: [], errorMessage: /NOT_FOUND \(code 404\): Requested entity was not found\./, usage: { input: null, output: null, totalTokens: 0 } });
+    expect(isRetryableAssistantError(failure)).toBe(false);
+    expect(cliStatus().lastRetirement).toEqual(["agy_not_found"]);
+    expect(takeParkedCliProcess("capacity")).toBeUndefined();
+    promptReply = undefined;
+    const recovered = await run([user, first, { role: "user", content: "Spot the 404." }, failure, { role: "user", content: "Continue." }]).result();
+    expect(recovered.stopReason).toBe("stop");
+    expect(spawnAgy).toHaveBeenCalledTimes(2);
+    expect(prompts.at(-1)?.map(block => block.type === "text" && block.text)).toEqual(expect.arrayContaining(["Check the fixture.", "OK", "Continue."]));
+    expect(JSON.stringify(prompts.at(-1))).not.toContain("NOT_FOUND");
+  });
+
+  it.each(["1.5.12", "1.5.23", "1.5.24"])("on %s lets Pi retry a notice-only 503 before tools, even with earlier tools in history", async build => {
+    version = build;
+    promptReply = answer(capacity.recovered, { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 2, totalTokens: 102 } });
+    const failure = await run([{ ...user }, { role: "toolResult", toolName: "read", toolCallId: "earlier", content: "retained" }, user]).result();
+    expect(failure).toMatchObject({ stopReason: "error", content: [], errorMessage: /UNAVAILABLE \(code 503\): No capacity available/,
+      usage: { input: 100, output: 2, totalTokens: 102, transport: { basis: "agy-acp-terminal" } } });
+    expect(isRetryableAssistantError(failure)).toBe(true);
+    expect(prompts).toHaveLength(2); // marker + one request, never a tether retry
+  });
+
+  it.each([true, false])("never lets Pi retry a 503 after a tool may have run (warm=%s)", async (warm) => {
+    version = "1.5.24";
+    let answerTool!: () => void;
+    promptReply = (update, end) => { answerTool = () => answer(capacity.recovered)(update, end); };
+    const send = CliProcess.prototype.sendPrompt;
+    const respond = vi.fn(() => queueMicrotask(answerTool));
+    const spy = vi.spyOn(CliProcess.prototype, "sendPrompt").mockImplementation(function (this: CliProcess, blocks) {
+      send.call(this, blocks);
+      this.onHandoffCall({ name: "read", piCallId: "fixture", arguments: {}, respond });
+    });
+    try {
+      const call = await run().result();
+      expect(call.stopReason).toBe("toolUse");
+      if (!warm) {
+        await takeParkedCliProcess("capacity")?.retire(["disconnected fixture"]);
+        respond.mockClear();
+        promptReply = answer(capacity.recovered);
+        spy.mockRestore();
+      }
+      const result = await run([user, call, { role: "toolResult", toolName: "read", toolCallId: "fixture", content: "ground truth" }]).result();
+      expect(result).toMatchObject({ stopReason: "error", content: [], errorMessage: /UNAVAILABLE.*not retried/i, usage: { input: null } });
+      expect(isRetryableAssistantError(result)).toBe(false);
+      expect(respond).toHaveBeenCalledTimes(warm ? 1 : 0);
+    } finally { spy.mockRestore(); }
+  });
+
+  it.each([
+    ["1.5.24", capacity.recovered.replace("code 503", "code 502")],
+    ["1.5.24", capacity.recovered.trim()],
+    ["1.5.24", "This is a quote:" + capacity.recovered],
+    ["1.5.24", "\n⚠ API error (attempt"],
+    ["2.0.0", capacity.recovered],
+  ])("leaves unrecognized text intact on %s: %j", async (build, text) => {
+    version = build;
+    promptReply = answer(text);
+    expect(await run().result()).toMatchObject({ stopReason: "stop", content: [{ type: "text", text }] });
+  });
+
+  const history = [{ role: "user", content: "a".repeat(100000) }, { role: "user", content: "b".repeat(100000) }];
+  const afterTool = [user, { role: "assistant", provider: "pi-agy-tether", content: [{ type: "toolCall", name: "read", id: "cold", arguments: {} }] },
+    { role: "toolResult", toolName: "read", toolCallId: "cold", content: "retained" }];
+
+  it.each(["marker", "staged"] as const)("keeps a recovered 503 out of the %s acknowledgement", async phase => {
+    version = "1.5.24";
+    hiddenReply = (kind, normal) => kind === phase ? answer(capacity.recovered + normal) : undefined;
+    expect(await run(phase === "staged" ? history : [user]).result()).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: "OK" }] });
+    expect(readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8")).toContain("⚠ API error (attempt 1)");
+  });
+
+  it.each([
+    ["marker", capacity.recovered, 1, true],
+    ["marker", capacity.final, 1, false],
+    ["staged", capacity.recovered, 2, true],
+    ["staged", capacity.final, 2, false],
+  ] as const)("refuses to proceed after a notice-only %s prompt (%j)", async (phase, text, count, retryable) => {
+    version = "1.5.24";
+    hiddenReply = kind => kind === phase ? answer(text) : undefined;
+    const result = await run(phase === "staged" ? history : [user]).result();
+    expect(result).toMatchObject({ stopReason: "error", rawStopReason: "end_turn", content: [], usage: { input: null, output: null },
+      errorMessage: retryable ? /UNAVAILABLE \(code 503\)/ : /NOT_FOUND \(code 404\)/ });
+    expect(isRetryableAssistantError(result)).toBe(retryable);
+    expect(prompts).toHaveLength(count);
+    expect(takeParkedCliProcess("capacity")).toBeUndefined();
+    if (phase === "staged") expect(cliStatus().lastRetirement).toEqual([retryable ? "agy_unavailable" : "agy_not_found"]);
+  });
+
+  it.each(["marker", "staged"] as const)("does not retry after a tool when a cold %s prompt returns 503", async phase => {
+    version = "1.5.24";
+    hiddenReply = kind => kind === phase ? answer(capacity.recovered) : undefined;
+    const result = await run(phase === "staged" ? [...history, ...afterTool] : afterTool).result();
+    expect(result).toMatchObject({ stopReason: "error", content: [], errorMessage: /UNAVAILABLE.*not retried/i });
+    expect(isRetryableAssistantError(result)).toBe(false);
+    expect(prompts).toHaveLength(phase === "staged" ? 2 : 1);
+  });
+
+  it("does not reinterpret a structural cancellation as a capacity failure", async () => {
+    version = "1.5.24";
+    promptReply = answer(capacity.recovered, { stopReason: "cancelled" });
+    expect(await run().result()).toMatchObject({ stopReason: "aborted", content: [] });
+  });
+});
+
 describe("versioned agent proof over ACP", () => {
   it("leaves an existing workspace recipe byte-for-byte untouched", async () => {
     const path = join(cwd, ".agents", "agents", "pi-local-explicit", "agent.md");
@@ -295,7 +616,7 @@ describe("versioned agent proof over ACP", () => {
       open(hydrogen, { handoffSocket, systemPrompt: "first", tools: [{ name: "one", description: "one", inputSchema: {} }] }),
       open(hydrogen, { handoffSocket, systemPrompt: "second", tools: [{ name: "two", description: "two", inputSchema: {} }] }),
     ]);
-    const [one, two] = vi.mocked(spawnAgy).mock.calls.map(([input]) => recipePath(input.agentName));
+    const [one, two] = vi.mocked(spawnAgy).mock.calls.map(([input]) => recipePath(input.cwd, input.agentName));
     expect(one).not.toBe(two);
     expect(readFileSync(one, "utf8")).toContain("\nfirst\n");
     expect(readFileSync(one, "utf8")).toContain("'one': { eager: true }");
@@ -321,7 +642,14 @@ describe("versioned agent proof over ACP", () => {
     await expect(open()).rejects.toThrow(/falling back/);
     expect(readFileSync(sentinel, "utf8")).toBe("untouched");
     for (const [input] of vi.mocked(spawnAgy).mock.calls)
-      expect(existsSync(recipePath(input.agentName))).toBe(false);
+      expect(existsSync(recipePath(input.cwd, input.agentName))).toBe(false);
+  });
+
+  it("records the conversation agy created even when a later open check fails", async () => {
+    outcome = "fallback-on-open";
+    const owned: string[] = [];
+    await expect(open(hydrogen, { onConversation: id => owned.push(id) })).rejects.toThrow(/falling back/);
+    expect(owned).toEqual([FAKE_SESSION]);
   });
 
   it("skips proof after a pass and verifies a different binary version", async () => {
@@ -332,6 +660,17 @@ describe("versioned agent proof over ACP", () => {
     version = "1.5.13";
     await open();
     expect(prompts).toEqual([markerPrompt, markerPrompt]);
+  });
+
+  it("does not reuse a pass proved with the old home-recipe format", async () => {
+    // Format 5 recipes lived in the agy home; workspace discovery needs its own proof.
+    const { createHash } = await import("node:crypto");
+    const format5 = createHash("sha256").update(JSON.stringify([version, 5, hydrogen])).digest("hex");
+    mkdirSync(join(agentProofPath(format5), ".."), { recursive: true });
+    writeFileSync(agentProofPath(format5), "");
+    expect(proofKey(version, hydrogen)).not.toBe(format5);
+    await (await open()).retire();
+    expect(prompts).toEqual([markerPrompt]);
   });
 
   it("never uses a passing Hydrogen proof to open Sonnet", async () => {
@@ -376,8 +715,11 @@ describe("versioned agent proof over ACP", () => {
     expect(prompts.at(-1)).toEqual(markerPrompt);
   });
 
-  it("opens and runs when the data home is read-only with no saved proof", async () => {
+  it("opens and runs when the proof cache is read-only with no saved proof", async () => {
     const roHome = mkdtempSync(join(tmpdir(), "pat-ro-home-"));
+    // agy needs its own home writable (it saves and renews its login there);
+    // the tether's optional caches beside it may be read-only.
+    mkdirSync(join(roHome, "agy-home"), { mode: 0o700 });
     chmodSync(roHome, 0o500);
     vi.stubEnv("PI_AGY_TETHER_HOME", roHome);
     try {
@@ -385,23 +727,37 @@ describe("versioned agent proof over ACP", () => {
       expect(prompts).toEqual([markerPrompt]);
       await send(cli);
       await cli.retire();
-      expect(readdirSync(roHome)).toEqual([]);
+      expect(readdirSync(roHome)).toEqual(["agy-home"]);
     } finally {
       chmodSync(roHome, 0o700);
       rmSync(roHome, { recursive: true, force: true });
     }
   });
 
-  it("skips the marker when a read-only data home already holds the proof", async () => {
+  it("skips the marker when a read-only proof cache already holds the proof", async () => {
     const roHome = mkdtempSync(join(tmpdir(), "pat-ro-home-"));
     const key = proofKey(version, hydrogen);
     expect(key).toBeDefined();
     writeFileSync(join(roHome, `agent-proof-${key}`), "");
+    mkdirSync(join(roHome, "agy-home"), { mode: 0o700 });
     chmodSync(roHome, 0o500);
     vi.stubEnv("PI_AGY_TETHER_HOME", roHome);
     try {
       await (await open()).retire();
       expect(prompts).toEqual([]);
+    } finally {
+      chmodSync(roHome, 0o700);
+      rmSync(roHome, { recursive: true, force: true });
+    }
+  });
+
+  it("names the agy home when it cannot be created, without falling back", async () => {
+    const roHome = mkdtempSync(join(tmpdir(), "pat-ro-home-"));
+    chmodSync(roHome, 0o500);
+    vi.stubEnv("PI_AGY_TETHER_HOME", roHome);
+    try {
+      await expect(open()).rejects.toThrow(/agy home .*agy-home.*must be writable.*PI_AGY_TETHER_HOME/s);
+      expect(spawnAgy).not.toHaveBeenCalled();
     } finally {
       chmodSync(roHome, 0o700);
       rmSync(roHome, { recursive: true, force: true });
@@ -554,7 +910,10 @@ describe("versioned agent proof over ACP", () => {
   it("retires a memory-heavy parked process and replays one Pi transcript only after it exits", async () => {
     const notify = vi.fn();
     const user = { role: "user", content: "first user prompt", timestamp: 0 };
-    const run = (messages: any[]) => streamViaAcp(model, { messages }, { cwd, sessionId: "memory", notify }).result();
+    const owned: string[] = [];
+    const run = (messages: any[]) => streamViaAcp(model, { messages }, {
+      cwd, sessionId: "memory", notify, recordConversation: id => owned.push(id),
+    }).result();
     // Preserve the lifecycle of a real syscall: the replacement may only
     // spawn after the first child sends exit, not when SIGTERM was sent.
     let releaseExit!: () => void;
@@ -571,6 +930,7 @@ describe("versioned agent proof over ACP", () => {
     const replacing = run([user, first, { role: "user", content: "second user prompt", timestamp: 1 }]);
     await new Promise<void>(resolve => setImmediate(resolve));
     const beforeExit = vi.mocked(spawnAgy).mock.calls.length;
+    expect(owned).toEqual([FAKE_SESSION]);
     releaseExit();
     expect(beforeExit).toBe(1);
     expect((await replacing).stopReason).toBe("stop");

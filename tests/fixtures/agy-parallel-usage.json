@@ -1,0 +1,721 @@
+{
+  "source": "agy 1.5.23 and 1.5.12 Hydrogen: measured DB protobuf field 9 scalar bytes for parallel multi-tool steps and 10+ mixed handoffs (including error and codemode image results); unrelated metadata removed; ACP occupancy and terminal counters unchanged.",
+  "cases": {
+    "1.5.23_parallel3": {
+      "version": "1.5.23",
+      "baselineIndex": 1,
+      "steps": [
+        {
+          "idx": 3,
+          "metadataHex": "4a0910f31318800348a701",
+          "counts": {
+            "input": 2547,
+            "output": 384,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 167,
+            "totalTokens": 2931
+          }
+        },
+        {
+          "idx": 7,
+          "metadataHex": "4a0710841918574838",
+          "counts": {
+            "input": 3204,
+            "output": 87,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 56,
+            "totalTokens": 3291
+          }
+        }
+      ],
+      "episodes": [
+        {
+          "kind": "handoff",
+          "stepIdx": 3,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 2931,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "terminal",
+          "stepIdx": 7,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 3291,
+                "size": 1048576
+              }
+            }
+          }
+        }
+      ],
+      "terminal": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 5751,
+            "outputTokens": 471,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 223,
+            "totalTokens": 6222
+          }
+        },
+        "id": 5
+      }
+    },
+    "1.5.23_mixed10": {
+      "version": "1.5.23",
+      "baselineIndex": 7,
+      "steps": [
+        {
+          "idx": 9,
+          "metadataHex": "4a0b10ad13188801288309483d",
+          "counts": {
+            "input": 2477,
+            "output": 136,
+            "cacheWrite": 0,
+            "cacheRead": 1155,
+            "reasoning": 61,
+            "totalTokens": 3768
+          }
+        },
+        {
+          "idx": 11,
+          "metadataHex": "4a0b10c01218820228af0c486d",
+          "counts": {
+            "input": 2368,
+            "output": 258,
+            "cacheWrite": 0,
+            "cacheRead": 1583,
+            "reasoning": 109,
+            "totalTokens": 4209
+          }
+        },
+        {
+          "idx": 14,
+          "metadataHex": "4a0c109d1418980228ee0e488301",
+          "counts": {
+            "input": 2589,
+            "output": 280,
+            "cacheWrite": 0,
+            "cacheRead": 1902,
+            "reasoning": 131,
+            "totalTokens": 4771
+          }
+        },
+        {
+          "idx": 17,
+          "metadataHex": "4a0b10b51418d801288a13487e",
+          "counts": {
+            "input": 2613,
+            "output": 216,
+            "cacheWrite": 0,
+            "cacheRead": 2442,
+            "reasoning": 126,
+            "totalTokens": 5271
+          }
+        },
+        {
+          "idx": 19,
+          "metadataHex": "4a0c10b81c18d00128be17488501",
+          "counts": {
+            "input": 3640,
+            "output": 208,
+            "cacheWrite": 0,
+            "cacheRead": 3006,
+            "reasoning": 133,
+            "totalTokens": 6854
+          }
+        },
+        {
+          "idx": 21,
+          "metadataHex": "4a0c10b51318830428f52348a402",
+          "counts": {
+            "input": 2485,
+            "output": 515,
+            "cacheWrite": 0,
+            "cacheRead": 4597,
+            "reasoning": 292,
+            "totalTokens": 7597
+          }
+        },
+        {
+          "idx": 25,
+          "metadataHex": "4a0a10a216185128a9274827",
+          "counts": {
+            "input": 2850,
+            "output": 81,
+            "cacheWrite": 0,
+            "cacheRead": 5033,
+            "reasoning": 39,
+            "totalTokens": 7964
+          }
+        },
+        {
+          "idx": 27,
+          "metadataHex": "4a0b10ab1118b00128ca2d486c",
+          "counts": {
+            "input": 2219,
+            "output": 176,
+            "cacheWrite": 0,
+            "cacheRead": 5834,
+            "reasoning": 108,
+            "totalTokens": 8229
+          }
+        }
+      ],
+      "episodes": [
+        {
+          "kind": "handoff",
+          "stepIdx": 9,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 3768,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 11,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 4209,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 14,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 4771,
+                "size": 1048576
+              }
+            }
+          },
+          "resultError": true
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 17,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 5271,
+                "size": 1048576
+              }
+            }
+          },
+          "resultNonText": true
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 19,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 6854,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 21,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 7597,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 25,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 7964,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "terminal",
+          "stepIdx": 27,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 8229,
+                "size": 1048576
+              }
+            }
+          }
+        }
+      ],
+      "terminal": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 21241,
+            "outputTokens": 1870,
+            "cachedReadTokens": 25552,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 999,
+            "totalTokens": 48663
+          }
+        },
+        "id": 7
+      }
+    },
+    "1.5.12_parallel3": {
+      "version": "1.5.12",
+      "baselineIndex": 1,
+      "steps": [
+        {
+          "idx": 3,
+          "metadataHex": "4a0910f21318a60348cd01",
+          "counts": {
+            "input": 2546,
+            "output": 422,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 205,
+            "totalTokens": 2968
+          }
+        },
+        {
+          "idx": 7,
+          "metadataHex": "4a0710a919185e483f",
+          "counts": {
+            "input": 3241,
+            "output": 94,
+            "cacheWrite": 0,
+            "cacheRead": 0,
+            "reasoning": 63,
+            "totalTokens": 3335
+          }
+        }
+      ],
+      "episodes": [
+        {
+          "kind": "handoff",
+          "stepIdx": 3,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 2968,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "terminal",
+          "stepIdx": 7,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 3335,
+                "size": 1048576
+              }
+            }
+          }
+        }
+      ],
+      "terminal": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 5787,
+            "outputTokens": 516,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 268,
+            "totalTokens": 6303
+          }
+        },
+        "id": 5
+      }
+    },
+    "1.5.12_mixed10": {
+      "version": "1.5.12",
+      "baselineIndex": 7,
+      "steps": [
+        {
+          "idx": 9,
+          "metadataHex": "4a0b10b413188c0128a8094841",
+          "counts": {
+            "input": 2484,
+            "output": 140,
+            "cacheWrite": 0,
+            "cacheRead": 1192,
+            "reasoning": 65,
+            "totalTokens": 3816
+          }
+        },
+        {
+          "idx": 11,
+          "metadataHex": "4a0b10c412188d0228db0c4878",
+          "counts": {
+            "input": 2372,
+            "output": 269,
+            "cacheWrite": 0,
+            "cacheRead": 1627,
+            "reasoning": 120,
+            "totalTokens": 4268
+          }
+        },
+        {
+          "idx": 14,
+          "metadataHex": "4a0b10a814188e02289e0f4879",
+          "counts": {
+            "input": 2600,
+            "output": 270,
+            "cacheWrite": 0,
+            "cacheRead": 1950,
+            "reasoning": 121,
+            "totalTokens": 4820
+          }
+        },
+        {
+          "idx": 17,
+          "metadataHex": "4a0c10ab1418db0228c513488002",
+          "counts": {
+            "input": 2603,
+            "output": 347,
+            "cacheWrite": 0,
+            "cacheRead": 2501,
+            "reasoning": 256,
+            "totalTokens": 5451
+          }
+        },
+        {
+          "idx": 19,
+          "metadataHex": "4a0b10be1d18840128ef174839",
+          "counts": {
+            "input": 3774,
+            "output": 132,
+            "cacheWrite": 0,
+            "cacheRead": 3055,
+            "reasoning": 57,
+            "totalTokens": 6961
+          }
+        },
+        {
+          "idx": 21,
+          "metadataHex": "4a0c10e91218ff0228ac2548a001",
+          "counts": {
+            "input": 2409,
+            "output": 383,
+            "cacheWrite": 0,
+            "cacheRead": 4780,
+            "reasoning": 160,
+            "totalTokens": 7572
+          }
+        },
+        {
+          "idx": 25,
+          "metadataHex": "4a0c109e1518d00128942848a601",
+          "counts": {
+            "input": 2718,
+            "output": 208,
+            "cacheWrite": 0,
+            "cacheRead": 5140,
+            "reasoning": 166,
+            "totalTokens": 8066
+          }
+        },
+        {
+          "idx": 27,
+          "metadataHex": "4a0b10aa1218a80128b12d4864",
+          "counts": {
+            "input": 2346,
+            "output": 168,
+            "cacheWrite": 0,
+            "cacheRead": 5809,
+            "reasoning": 100,
+            "totalTokens": 8323
+          }
+        }
+      ],
+      "episodes": [
+        {
+          "kind": "handoff",
+          "stepIdx": 9,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 3816,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 11,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 4268,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 14,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 4820,
+                "size": 1048576
+              }
+            }
+          },
+          "resultError": true
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 17,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 5451,
+                "size": 1048576
+              }
+            }
+          },
+          "resultNonText": true
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 19,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 6961,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 21,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 7572,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": null,
+          "update": null
+        },
+        {
+          "kind": "handoff",
+          "stepIdx": 25,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 8066,
+                "size": 1048576
+              }
+            }
+          }
+        },
+        {
+          "kind": "terminal",
+          "stepIdx": 27,
+          "update": {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+              "sessionId": "recorded-session",
+              "update": {
+                "sessionUpdate": "usage_update",
+                "used": 8323,
+                "size": 1048576
+              }
+            }
+          }
+        }
+      ],
+      "terminal": {
+        "jsonrpc": "2.0",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 21306,
+            "outputTokens": 1917,
+            "cachedReadTokens": 26054,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 1045,
+            "totalTokens": 49277
+          }
+        },
+        "id": 7
+      }
+    }
+  }
+}

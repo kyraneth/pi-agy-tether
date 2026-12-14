@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { tetherHome } from "./data-dir.js";
 
 export const GENERATION_CONTROLS_FACT = "ACP does not carry Pi's temperature, maxTokens, or toolChoice.";
-export const RESULT_FRAMING_FACT = "agy adds Created At and Completed At timestamps to Pi tool results.";
+export const RESULT_FRAMING_FACT = "On measured older builds, agy adds Created At and Completed At timestamps to single-text Pi tool results; 1.5.24 did not.";
 export const TOOL_CATALOG_FACT = "agy cannot verify the exact Pi tool catalog; it can omit or rewrite Pi declarations and add native tools.";
 export const EMPTY_CATALOG_FACT = "agy cannot verify an empty tool catalog; native tools may still be offered.";
 
@@ -13,14 +13,23 @@ export function transportLogPath(): string {
 
 const loggedFacts = new Set<string>();
 
-export function logTransportFact(message: string): void {
+/**
+ * A failure's error code for the transport log, never its message: messages
+ * can carry local paths or other text the log must not hold.
+ */
+export function errorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,31}$/.test(code) ? code : "unknown";
+}
+
+export function logTransportFact(message: string, { repeat = false } = {}): void {
   const path = transportLogPath();
   const key = `${path}\0${message}`;
-  if (loggedFacts.has(key)) return;
+  if (!repeat && loggedFacts.has(key)) return;
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     appendFileSync(path, `${new Date().toISOString()} ${message}\n`, { mode: 0o600 });
-    loggedFacts.add(key);
+    if (!repeat) loggedFacts.add(key);
   } catch {
     // Diagnostics must neither block inference nor fall back to the screen.
   }
@@ -62,13 +71,17 @@ export function transportNotice(
   else console.warn(`[pi-agy-tether] ${message}`);
 }
 
-// Measured with single-text MCP read results on agy 1.5.12 and 1.5.16:
-// 30,035 raw bytes were clipped on both; on 1.5.16, 10,162 raw + 78
-// timestamp bytes fit, but 10,163 + 78 were clipped. The visible excerpt
-// can be slightly smaller than the cap (e.g. 10,239 B).
+// Measured single-text MCP reads: on 1.5.16 and 1.5.23, 10,162 raw bytes
+// plus timestamps fit and 10,163 clipped. On 1.5.24, timestamps are absent:
+// 10,240 fit and 10,241 clipped. The 30,035-byte probe clipped on all listed
+// builds, and the rendered excerpt can be slightly smaller than the cap.
 const RENDERED_TEXT_LIMIT_BYTES = 10_240;
-const OBSERVED_TIMESTAMP_BYTES = 78;
-const measuredBuilds = new Set(["1.5.12", "1.5.16"]);
+const measuredTimestampBytes: ReadonlyMap<string, number> = new Map([
+  ["1.5.12", 78],
+  ["1.5.16", 78],
+  ["1.5.23", 78],
+  ["1.5.24", 0],
+]);
 const formatBytes = new Intl.NumberFormat("en-US").format;
 
 export type ResultLossNotice = { message: string; surface: "log" | "screen" };
@@ -80,11 +93,12 @@ export function* resultLossNotices(
   result: { content: ({ type: "text"; text: string } | { type: "image" })[]; isError?: boolean },
 ): Iterable<ResultLossNotice> {
   const causes: string[] = [];
-  if (!measuredBuilds.has(version)) causes.push("unmeasured agy version");
+  const timestampBytes = measuredTimestampBytes.get(version);
+  if (timestampBytes === undefined) causes.push("unmeasured agy version");
   if (result.isError) causes.push("error result");
   if (result.content.some(block => block.type === "image")) causes.push("image result");
   else if (result.content.length !== 1) causes.push("non-single-text result");
-  if (causes.length) {
+  if (causes.length || timestampBytes === undefined) {
     for (const cause of causes) {
       yield {
         surface: "log",
@@ -96,7 +110,7 @@ export function* resultLossNotices(
   const block = result.content[0];
   if (block?.type !== "text") return;
   const bytes = Buffer.byteLength(block.text, "utf8");
-  if (bytes + OBSERVED_TIMESTAMP_BYTES > RENDERED_TEXT_LIMIT_BYTES) {
+  if (bytes + timestampBytes > RENDERED_TEXT_LIMIT_BYTES) {
     yield { surface: "screen", message: `agy clipped ${tool} from ${formatBytes(bytes)} to a ${formatBytes(RENDERED_TEXT_LIMIT_BYTES)}-byte limit; Pi kept the full result.` };
   }
 }

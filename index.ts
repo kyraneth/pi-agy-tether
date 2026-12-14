@@ -6,19 +6,21 @@
  * the handoff broker so Pi remains the only tool executor and history owner.
  */
 
+import { CONVERSATION_ENTRY, conversationRecord } from "./src/conversation-record.js";
 import { registerApiDispatch } from "pi-tether-core/register";
+import { registerTetherUsage } from "pi-tether-core/usage";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { streamViaAcp } from "./src/provider.js";
 import { agyModels, setAgyCatalog } from "./src/cli-catalog.js";
 import { probeStartup, startupCatalog, writeCachedFamilies } from "./src/model-discovery.js";
 import { registerLoginCommand } from "./src/login-command.js";
-import { cliStatusLine, recordStatus } from "./src/cli-status.js";
+import { cliStatusLine, recordStatus, signInLines, writeSignInRecord } from "./src/cli-status.js";
 import { killAllProcesses, validateCliPresence } from "./src/process-manager.js";
 import { memoryGuardDoctor } from "./src/agy-memory.js";
 import { startHandoffBroker, stopHandoffBroker } from "./src/handoff-broker.js";
 import { cleanupRuntimeDir } from "./src/runtime-dir.js";
-import { retireAllCliProcesses } from "./src/cli-process.js";
+import { checkpointLiveUsage, retireAllCliProcesses } from "./src/cli-process.js";
 import { rewriteOverflowMessage } from "./src/overflow.js";
 import { piContext } from "./src/pi-context.js";
 import type { ToolDefinition } from "./src/mcp-config.js";
@@ -29,6 +31,7 @@ import {
   type NativeSearchQuery, type NativeSearchSurface,
 } from "./src/native-search.js";
 
+process.on("exit", checkpointLiveUsage);
 process.on("exit", killAllProcesses);
 process.on("exit", () => void stopHandoffBroker());
 process.on("exit", cleanupRuntimeDir);
@@ -57,7 +60,8 @@ function notifyPi(ctx: { hasUI: boolean; ui: { notify: (message: string, type: "
 export default async function (pi: ExtensionAPI) {
   let notify: (message: string) => void = (message) => notifyPi(undefined, message);
   let recordResultNotice: ((notice: ResultLossNotice) => void) | undefined;
-  let recordUsageUnavailable: (() => void) | undefined;
+  let recordConversation: ((conversationId: string, agyVersion: string) => void) | undefined;
+  const { captureStepRecorder } = registerTetherUsage(pi, PROVIDER_ID);
   let search: NativeSearchSurface | undefined;
   let refreshLoginCatalog: ((signal: AbortSignal) => Promise<string[]>) | undefined;
   const displayNativeSearch = nativeSearchEnabled() && !strictTransport();
@@ -88,19 +92,14 @@ export default async function (pi: ExtensionAPI) {
       search = surface;
     }
     recordResultNotice = (notice) => pi.appendEntry(RESULT_NOTICE_ENTRY, { ...notice, sessionId });
-    const usageEntry = "pi-agy-tether:usage-unavailable";
-    let loggedUsage = entries.some(entry => entry.type === "custom" && entry.customType === usageEntry);
-    recordUsageUnavailable = () => {
-      if (loggedUsage) return;
-      loggedUsage = true;
-      pi.appendEntry(usageEntry, { message: "agy spend could not be attributed to a Pi assistant message. Usage and cost are unavailable; totalTokens is context occupancy." });
-    };
+    recordConversation = (conversationId, agyVersion) =>
+      pi.appendEntry(CONVERSATION_ENTRY, conversationRecord(sessionId, conversationId, agyVersion));
   });
 
   pi.registerCommand("agy-doctor", {
-    description: "Show agy transport, memory guard and diagnostic log settings",
+    description: "Show the agy home and sign-in, transport, memory guard and diagnostic log settings",
     handler: async (_args, ctx) => {
-      ctx.ui.notify(`${transportDoctor()}\n${memoryGuardDoctor()}`, "info");
+      ctx.ui.notify(`${signInLines().join("\n")}\n${transportDoctor()}\n${memoryGuardDoctor()}`, "info");
     },
   });
 
@@ -118,12 +117,30 @@ export default async function (pi: ExtensionAPI) {
       model: Parameters<typeof streamViaAcp>[0],
       context: Parameters<typeof streamViaAcp>[1],
       options?: Parameters<typeof streamViaAcp>[2],
-    ) =>
-      streamViaAcp(model, context, {
+    ) => {
+      const recordStep = captureStepRecorder();
+      return streamViaAcp(model, context, {
         ...options,
         notify,
         recordResultNotice,
-        recordUsageUnavailable,
+        recordConversation,
+        recordUsageObservation(observation) {
+          const { conversationId, baselineIdx, phase, confidence, rows, acpContextTokens, acpTerminalUsage } = observation;
+          for (const { origin, ...row } of rows) {
+            const { input, output, cacheRead, cacheWrite } = row;
+            const totalTokens = input === null || output === null || cacheRead === null || cacheWrite === null
+              ? null : input + output + cacheRead + cacheWrite;
+            recordStep({
+              ...row, model: model.id, totalTokens, basis: "agy-step-db", versionVerified: confidence.versionVerified,
+              reason: [confidence.reason, baselineIdx === null ? "prompt baseline unreadable" : null,
+                origin?.stepIdx === row.idx && origin.conversationId === conversationId ? null : "step origin unconfirmed",
+                totalTokens === null ? "step counters undecodable" : null].filter(Boolean).join("; ") || null,
+              source: { conversationId }, unboundTurn: baselineIdx === null,
+              reconciliation: { phase, baselineIdx, origin, agyVersion: confidence.agyVersion, acpContextTokens,
+                ...(acpTerminalUsage ? { acpTerminalUsage } : {}), ...confidence.reconciliation },
+            });
+          }
+        },
         search,
         prepareMcp: async (effectiveContext) => {
           const toolDefs: ToolDefinition[] = piContext(effectiveContext).tools.map(
@@ -139,6 +156,7 @@ export default async function (pi: ExtensionAPI) {
           };
         },
       });
+    };
 
     const providerConfig = (models: any[]) => ({
       baseUrl: "pi-agy-tether",
@@ -196,7 +214,7 @@ export default async function (pi: ExtensionAPI) {
 
     pi.registerCommand("agy-cli", {
       description:
-        "Show the agy ACP session facts: client version, loaded agent marker, offered models, login link",
+        "Show the agy ACP session facts: client version, loaded agent marker, offered models, agy home and sign-in",
       handler: async (_args, ctx) => {
         ctx.ui.notify(cliStatusLine(), "info");
       },
@@ -226,9 +244,10 @@ export default async function (pi: ExtensionAPI) {
 
   registerLoginCommand(pi, async (account, signal) => {
     // Never carry an account/model observation from an earlier login forward.
-    recordStatus({ loginAccount: account, offeredModels: undefined, loginLinked: false });
+    writeSignInRecord(account);
+    recordStatus({ offeredModels: undefined, signedIn: undefined, plan: undefined });
     const offeredModels = await refreshLoginCatalog?.(signal) ?? [];
-    recordStatus({ offeredModels, loginLinked: offeredModels.length > 0 });
+    recordStatus({ offeredModels });
     return [
       account ? `agy signed in as ${account}.` : "agy completed sign-in but did not report an account name.",
       `Offered models: ${offeredModels.length ? offeredModels.join(", ") : "not observed; see /agy-cli after starting an agy model"}`,

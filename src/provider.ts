@@ -28,7 +28,8 @@ import {
 } from "./cli-process.js";
 import { assertImageSupport } from "./cli-catalog.js";
 import { splitRefusedPrompt } from "./agent-recipe.js";
-import { createEventBridge, PROVIDER_ID, unavailableUsage } from "./event-bridge.js";
+import { acpUsage, createEventBridge, PROVIDER_ID, unavailableUsage } from "./event-bridge.js";
+import { VendorPromptFailure } from "./vendor-notices.js";
 import type { ToolDefinition } from "./mcp-config.js";
 import type { HandoffResult } from "./handoff-broker.js";
 import {
@@ -37,6 +38,7 @@ import {
 } from "./degradations.js";
 import { TurnLimitError, type TurnPlan } from "./turn-budget.js";
 import { allowSearchArgs, nativeSearchEnabled, type NativeSearchSurface } from "./native-search.js";
+import type { RecordUsageObservation } from "./prompt-usage.js";
 
 /** Extended stream options: Pi's SimpleStreamOptions plus host plumbing. */
 export type StreamViaAcpOptions = SimpleStreamOptions & {
@@ -45,8 +47,9 @@ export type StreamViaAcpOptions = SimpleStreamOptions & {
   notify?: (message: string) => void;
   /** Record every result disclosure in Pi’s journal, including suppressed repeats. */
   recordResultNotice?: (notice: ResultLossNotice) => void;
-  /** Journal-only diagnostic; never a screen notification. */
-  recordUsageUnavailable?: () => void;
+  recordUsageObservation?: RecordUsageObservation;
+  /** Record which agy conversation serves this Pi session (ids only). */
+  recordConversation?: (conversationId: string, agentVersion: string) => void;
   search?: NativeSearchSurface;
   /**
    * Build the Pi tool surface from the effective (post-hook) request. The
@@ -98,6 +101,16 @@ function isUnsentPiFailure(message: any): boolean {
       (k) => message.usage[k] === 0 || message.usage[k] === null,
     )
   );
+}
+
+function currentTurnMayHaveRunTool(messages: readonly any[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role === "user") return false;
+    if (m?.role === "toolResult" || (m?.role === "assistant" && Array.isArray(m.content) &&
+      m.content.some((block: any) => block?.type === "toolCall"))) return true;
+  }
+  return false;
 }
 
 /** pi toolResult content → MCP tool result agy's blocked call receives. */
@@ -191,8 +204,20 @@ export function streamViaAcp(
   const notice = (message: string, once?: string) =>
     transportNotice(options?.sessionId, options?.notify, message, once);
 
-  function failPiRequest(error: string, reason: "error" | "aborted" = "error") {
-    endStreamWithError(stream, emptyMessage(model), error, reason);
+  // Preserve evidence of a dispatched tool even if a payload hook removes it.
+  let mayHaveRunTool = currentTurnMayHaveRunTool(context.messages);
+  function vendorErrorMessage(failure: VendorPromptFailure): string {
+    // Pi classifies retries by errorMessage text. Keep the vendor's exact
+    // message on screen/log, not in the retry-classified field after a tool.
+    if (failure.notice.code !== 503 || !mayHaveRunTool) return failure.message;
+    notice(failure.message);
+    return "agy: UNAVAILABLE. Pi tools may already have run; this turn was not retried.";
+  }
+
+  function failPiRequest(error: string, reason: "error" | "aborted" = "error", failure?: VendorPromptFailure) {
+    const output = emptyMessage(model);
+    if (failure) failure.annotate(output);
+    endStreamWithError(stream, output, error, reason);
   }
 
   debug("call", { aborted: options?.signal?.aborted, sessionId: options?.sessionId });
@@ -283,6 +308,7 @@ export function streamViaAcp(
       return;
     }
     const messages = prepared.messages as any[];
+    mayHaveRunTool ||= currentTurnMayHaveRunTool(messages);
     const stale = cliSessionIsStale(messages);
     let delta = deltaMessages(messages);
     const signature = requestSignature([
@@ -337,6 +363,7 @@ export function streamViaAcp(
       }
     }
 
+    mayHaveRunTool ||= mode === "handoff";
     if (mode !== "handoff") {
       const constraint = prepared.tools?.length ? TOOL_CATALOG_FACT : EMPTY_CATALOG_FACT;
       if (strict) {
@@ -383,6 +410,7 @@ export function streamViaAcp(
         handoffSocket: handoffSocket!,
         signal: options?.signal,
         onProcessEvent: (message) => notice(message),
+        onConversation: options?.recordConversation,
         replayMessages: messages,
         ...(nativeSearch ? { nativeTool: "search_web", allowNativeArgs: allowSearchArgs, onNativeSearch: options?.search?.record } : {}),
       });
@@ -424,11 +452,11 @@ export function streamViaAcp(
           if (invalidated()) throw new Error("Staged context was invalidated by agy lifecycle");
         }
       } catch (error) {
-        await live.retire(["staged_turn_failed"]);
+        await live.retire([error instanceof VendorPromptFailure ? error.retirement : "staged_turn_failed"]);
         throw error;
       }
     }
-    const bridge = createEventBridge(stream, model);
+    const bridge = createEventBridge(stream, model, { version: live.agentVersion });
     let streamEnded = false;
     let finished = false;
     let aborted = false;
@@ -448,18 +476,20 @@ export function streamViaAcp(
       message: string,
       reason: "error" | "aborted",
       retirement: string[],
+      includeMarker = true,
     ) {
       if (finished) return;
       bridge.finalizeBlocks();
+      discloseDenials();
       const output = bridge.getOutput();
       if (!streamEnded) {
-        if (output.usage.input === null) options?.recordUsageUnavailable?.();
+        if (!Object.hasOwn(output.usage, "transport")) bridge.applyUsage(acpUsage(undefined));
         streamEnded = true;
         endStreamWithError(
           stream,
           {
             ...output,
-            content: output.content.length
+            content: !includeMarker || output.content.length
               ? output.content
               : [{ type: "text" as const, text: `Error: ${message}` }],
           },
@@ -471,15 +501,32 @@ export function streamViaAcp(
       void live.retire(retirement);
     }
 
-    function endWithDone(reason: any) {
+    /**
+     * Put every tool call the tether refused in this episode on the Pi message
+     * itself (names only), whatever way the episode ends. The transport log is
+     * best effort and is not the disclosure.
+     */
+    function discloseDenials(): string[] {
+      const denied = [...new Set(live.takeDeniedCalls())];
+      if (denied.length) {
+        (bridge.getOutput().diagnostics ??= []).push({
+          type: "tool-denied", timestamp: Date.now(), details: { calls: denied },
+        });
+        logTransportFact(`agy asked to run ${denied.join(", ")}, which Pi had not authorized for this session; this call was denied.`, { repeat: true });
+      }
+      return denied;
+    }
+
+    function endWithDone(reason: any, retirement?: string[]) {
       if (finished) return;
+      discloseDenials();
       streamEnded = true;
       const output = bridge.getOutput();
-      if (output.usage.input === null) options?.recordUsageUnavailable?.();
       stream.push({ type: "done", reason, message: { ...output, stopReason: reason } });
       stream.end();
       finishEpisode();
-      if (piSessionId) parkCliProcess(piSessionId, live, "idle");
+      if (retirement) void live.retire(retirement);
+      else if (piSessionId) parkCliProcess(piSessionId, live, "idle");
       else void live.retire(["noPiSession"]);
     }
 
@@ -491,16 +538,36 @@ export function streamViaAcp(
       onPromptResult(result) {
         if (finished) return;
         debug("prompt result", result);
-        bridge.applyResult(result, live.terminalUsage(result.usage, bridge.contextTokens()));
-        bridge.finalizeBlocks();
+        // ACP reports cumulative spend. Only terminal-episode counts can
+        // distinguish a generated quote from a quota stop after a handoff.
+        const counts = live.terminalUsage(result.usage, bridge.contextTokens());
+        const failure = bridge.vendorFailure(result.stopReason, counts);
         const output = bridge.getOutput();
+        if (!aborted && failure) {
+          bridge.applyUsage(counts);
+          failure.annotate(output);
+          endWithError(vendorErrorMessage(failure), "error", [failure.retirement], false);
+          return;
+        }
+        bridge.applyResult(result, counts);
+        bridge.finalizeBlocks();
+        const denied = discloseDenials();
+        const acted = output.content.some(block =>
+          (block.type === "text" && block.text.trim().length > 0) || block.type === "toolCall");
+        if (!aborted && denied.length && !acted) {
+          endWithError(
+            `agy asked to run ${denied.join(", ")}, which Pi had not authorized for this session; this call was denied and the turn produced no reply. The reported usage is kept.`,
+            "error", ["permission_denied"], false,
+          );
+          return;
+        }
         if (output.stopReason === "toolUse") output.stopReason = "stop";
         const reason = aborted ? "aborted" : output.stopReason;
         live.piHistory = {
           length: messages.length + 1,
           hash: historyHash([...messages, output]),
         };
-        endWithDone(reason);
+        endWithDone(reason, bridge.sawNotFound() ? ["agy_not_found"] : undefined);
       },
       onHandoffCall(invocation) {
         if (finished) return;
@@ -511,7 +578,8 @@ export function streamViaAcp(
           });
           return;
         }
-        bridge.applyUsage(live.handoffUsage(bridge.contextTokens()));
+        discloseDenials();
+        bridge.applyUsage(live.handoffUsage(bridge.contextTokens(), invocation.piCallId));
         bridge.pushToolCall({
           id: invocation.piCallId,
           name: invocation.name,
@@ -579,7 +647,7 @@ export function streamViaAcp(
     if (plan) {
       try {
         options?.signal?.throwIfAborted();
-        live.sendPrompt(plan.finalTurn);
+        live.sendPrompt(plan.finalTurn, options?.recordUsageObservation);
       } catch (error) {
         finishEpisode();
         await live.retire([plan.stagedTurns.length ? "staged_turn_failed" : "prompt_not_sent"]);
@@ -604,13 +672,11 @@ export function streamViaAcp(
   (async () => {
     try {
       await runOnce();
-    } catch (error: any) {
-      failPiRequest(
-        options?.signal?.aborted
-          ? "Request aborted"
-          : (error?.message ?? "Unexpected error in streamViaAcp"),
-        options?.signal?.aborted ? "aborted" : "error",
-      );
+    } catch (error: unknown) {
+      if (options?.signal?.aborted) failPiRequest("Request aborted", "aborted");
+      else if (error instanceof VendorPromptFailure)
+        failPiRequest(vendorErrorMessage(error), "error", error);
+      else failPiRequest(error instanceof Error ? error.message : "Unexpected error in streamViaAcp");
     }
   })();
 

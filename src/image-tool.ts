@@ -8,6 +8,7 @@ import { basename, extname, join, resolve } from "node:path";
 import { CliProcess } from "./cli-process.js";
 import { appDataDir, tetherHome } from "./data-dir.js";
 import { acpUsage, PROVIDER_ID, type AcpPromptResult } from "./event-bridge.js";
+import { CONVERSATION_ENTRY, conversationRecord } from "./conversation-record.js";
 import { runtimeDir } from "./runtime-dir.js";
 
 const TOOL = "generate_image";
@@ -99,7 +100,8 @@ async function verifiedOutput(sessionId: string, imageName: string, root: string
   return { path, bytes, width, height, mimeType: "image/jpeg" as const };
 }
 
-export async function generateImage(params: ImageParams, sessionId: string, modelId: string, signal?: AbortSignal) {
+export async function generateImage(params: ImageParams, sessionId: string, modelId: string, signal?: AbortSignal,
+  onConversation?: (conversationId: string, agentVersion: string) => void) {
   let cli: CliProcess | undefined;
   let dispatched = false;
   try {
@@ -120,7 +122,7 @@ export async function generateImage(params: ImageParams, sessionId: string, mode
     };
     cli = await CliProcess.open({
       imageWorkspace: work, modelId, tools: [], signature: "image", handoffSocket: "", signal,
-      oneShot: true, nativeTool: TOOL, allowNativeArgs: argsMatch,
+      oneShot: true, nativeTool: TOOL, allowNativeArgs: argsMatch, onConversation,
       preflightProblem: text => classify(text)?.message,
       systemPrompt: "You are an image-tool adapter. When given generate_image arguments, make one generate_image call using the supplied ImageName, ImagePaths and AspectRatio exactly. Do not use unlisted paths or any other tool. Do not call it again on failure. Then report briefly whether it succeeded.",
     });
@@ -203,8 +205,10 @@ export function registerImageTool(pi: ExtensionAPI): void {
     async execute(_id, params, signal, _onUpdate, ctx) {
       try {
         const modelId = ctx.model?.provider === PROVIDER_ID ? ctx.model.id : DEFAULT_ORCHESTRATOR;
-        const { info, image, usage } = await generateImage(params, ctx.sessionManager.getSessionId(), modelId, signal);
-        const { present, ...counts } = usage;
+        const piSessionId = ctx.sessionManager.getSessionId();
+        const { info, image, usage } = await generateImage(params, piSessionId, modelId, signal,
+          (conversationId, agyVersion) => pi.appendEntry(CONVERSATION_ENTRY, conversationRecord(piSessionId, conversationId, agyVersion)));
+        const { present, missing: _missing, notes: _notes, confidence: _confidence, ...counts } = usage;
         return {
           content: [{ type: "text" as const, text: `${JSON.stringify(info)}\n${IMAGE_MODEL_UNVERIFIED}` }, image],
           details: info,
