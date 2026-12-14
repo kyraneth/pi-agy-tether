@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { TEST_FAMILIES } from "./fixtures/families.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getBuiltinModels as getModels } from "@earendil-works/pi-ai/providers/all";
 import {
-  FALLBACK_FAMILIES,
   agyFamilies,
   agyModels,
   effortFor,
@@ -57,7 +57,8 @@ const sessionNew = () => ({
   ],
 });
 
-afterEach(() => setAgyCatalog(FALLBACK_FAMILIES));
+beforeEach(() => setAgyCatalog(TEST_FAMILIES));
+afterEach(() => setAgyCatalog([]));
 
 describe("agy's offered list", () => {
   it("groups per-effort variants into one family each", () => {
@@ -156,16 +157,31 @@ describe("limits", () => {
 });
 
 describe("catalog rows", () => {
-  it("starts on the three fallback families", () => {
-    expect(agyFamilies().map((f) => f.id)).toEqual([
-      "gemini-4-hydrogen",
-      "gemini-4-neon",
-      "claude-sonnet-5-5",
+  it("starts empty in a freshly imported module", async () => {
+    vi.resetModules();
+    const fresh = await import("../src/cli-catalog.js");
+    expect(fresh.agyFamilies()).toEqual([]);
+    expect(fresh.agyModels()).toEqual([]);
+  });
+
+  it("offers nothing until agy has offered something, and nothing after an empty answer", () => {
+    setAgyCatalog([]);
+    expect(agyFamilies()).toEqual([]);
+    expect(agyModels()).toEqual([]);
+    expect(familyFor("gemini-4-hydrogen")).toBeUndefined();
+  });
+
+  it("registers exactly the families and levels a mixed Gemini and non-Gemini answer offers", () => {
+    const offered = familiesFromOffered([
+      { id: "gemini-4-neon-low" }, { id: "gemini-4-neon-high" },
+      { id: "claude-opus-5-5-medium" }, { id: "gpt-oss-120b-medium" },
+    ], new Map([["gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"]]));
+    setAgyCatalog(offered);
+    expect(agyModels().map(row => row.id)).toEqual(["gemini-4-neon", "claude-opus-5-5", "gpt-oss-120b-medium"]);
+    expect(agyFamilies().map(f => [f.id, f.effortLevels])).toEqual([
+      ["gemini-4-neon", ["low", "high"]], ["claude-opus-5-5", ["medium"]], ["gpt-oss-120b-medium", []],
     ]);
-    expect(familyFor("gemini-4-hydrogen")).toMatchObject({
-      contextWindow: 1_048_576,
-      maxTokens: 262_144,
-    });
+    expect(familyFor("gemini-4-hydrogen")).toBeUndefined();
   });
 
   it("registers whatever the discovered catalog says", () => {

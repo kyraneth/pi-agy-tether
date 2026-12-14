@@ -28,8 +28,11 @@ if (args.includes('--login')) {
   const home = args[args.indexOf('--gemini-dir') + 1], app = args[args.indexOf('--app-data-dir') + 1];
   if (JSON.parse(fs.readFileSync(path.join(home, app, 'settings.json'), 'utf8')).toolPermission !== 'strict') process.exit(5);
   fs.writeFileSync(path.join(process.env.HOME, 'login.pid'), String(process.pid));
+  fs.writeFileSync(path.join(process.env.HOME, 'login.argv'), JSON.stringify(args));
   console.error('do-not-display-vendor-stderr');
   console.log('https://example.invalid/o/oauth2/auth');
+  // A well-formed link on another host must never be shown as the sign-in link.
+  console.log('https://accounts.example.invalid/o/oauth2/auth?state=example');
   console.log('Open this link in a browser to log in with Google:');
   process.stdout.write('  https://accounts.google.com/o/oauth2/');
   setImmediate(() => console.log('auth?state=example'));
@@ -97,6 +100,9 @@ async function drive(action: "submit" | "cancel" | "wrong-code" | "invalidate-se
       const tui = { requestRender() {
         const frame = component.render(80).join("\n");
         frames.push(frame);
+        // A foreign link shown as the sign-in link ends the dialog, so the
+        // display assertion below fails instead of the test timing out.
+        if (!acted && /example\.invalid/.test(frame)) { acted = true; component.handleInput("\x1b"); return; }
         if (!acted && frame.includes(AUTH_URL)) {
           acted = true;
           if (action === "cancel") component.handleInput("\x1b");
@@ -120,6 +126,9 @@ async function drive(action: "submit" | "cancel" | "wrong-code" | "invalidate-se
 
 it("drives the official Google prompt without rendering the authorization code, then refreshes offered models", async () => {
   const { display, registerProvider } = await drive("submit");
+  // Exactly the official login aimed at the tether's own home, nothing more.
+  expect(JSON.parse(readFileSync(join(home, "login.argv"), "utf8")))
+    .toEqual(["acp", "--login", "--app-data-dir", "antigravity-cli", "--gemini-dir", geminiDir()]);
   expect(display).toContain(FIXTURE_ACCOUNT);
   expect(display).toContain("offered-model");
   expect(registerProvider.mock.lastCall?.[1].models.map((model: any) => model.id)).toEqual(["offered-model"]);
@@ -127,6 +136,18 @@ it("drives the official Google prompt without rendering the authorization code, 
   expect(existsSync(join(geminiDir(), "antigravity-cli", "antigravity-oauth-token"))).toBe(true);
   expect(existsSync(join(home, ".gemini"))).toBe(false);
   expect(readSignInRecord()?.account).toBe(FIXTURE_ACCOUNT);
+});
+
+it.each([
+  ["with arguments", "pasted-code", true],
+  ["while Pi is busy", "", false],
+])("refuses /agy-login %s and starts no sign-in", async (_case, args, idle) => {
+  const notify = vi.fn();
+  const custom = vi.fn();
+  await (await register()).handler(args, { hasUI: true, isIdle: () => idle, ui: { notify, custom } });
+  expect(custom).not.toHaveBeenCalled();
+  expect(existsSync(join(home, "login.pid"))).toBe(false);
+  expect(notify).toHaveBeenCalledWith("Run /agy-login without arguments when Pi is idle. Paste any code only in the sign-in prompt.", "warning");
 });
 
 it("cancels and reaps agy while it waits for browser sign-in", async () => {

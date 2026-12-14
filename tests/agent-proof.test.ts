@@ -1,4 +1,5 @@
-import { EventEmitter } from "node:events";
+import { TEST_FAMILIES } from "./fixtures/families.js";
+import { EventEmitter, getEventListeners } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { proofKey, recipePath } from "../src/agent-recipe.js";
 import { CliProcess, retireAllCliProcesses, takeParkedCliProcess } from "../src/cli-process.js";
-import { FALLBACK_FAMILIES, familyRow, setAgyCatalog } from "../src/cli-catalog.js";
+import { familyRow, setAgyCatalog } from "../src/cli-catalog.js";
 import { agentProofPath, appDataDir } from "../src/data-dir.js";
 import { encode } from "jpeg-js";
 import { generateImage, imageArtifactRoot, registerImageTool } from "../src/image-tool.js";
@@ -14,6 +15,13 @@ import { historyHash } from "../src/pi-context.js";
 import { streamViaAcp } from "../src/provider.js";
 import { startHandoffBroker, stopHandoffBroker } from "../src/handoff-broker.js";
 import { spawnAgy } from "../src/process-manager.js";
+import { connect } from "node:net";
+import { PAGE_BYTES, PAGE_TOOL } from "../src/result-pages.js";
+import {spawn} from 'node:child_process';
+import {createInterface} from 'node:readline';
+import {DatabaseSync} from 'node:sqlite';
+import {pbInference,pbTool} from './fixtures/usage-witness.js';
+import {PromptUsage} from '../src/prompt-usage.js';
 import { cliStatus } from "../src/cli-status.js";
 import { watchAgyMemory } from "../src/agy-memory.js";
 import type { PromptBlock } from "../src/pi-context.js";
@@ -49,11 +57,13 @@ let blockRealPrompt: boolean;
 let stageFault: "refusal" | "cancelled" | "rpc" | undefined;
 type PromptReply = (update: (update: object) => void, end: (result?: object) => void) => void;
 let promptReply: PromptReply | undefined;
+/** Send a frame from the fake agy, e.g. a permission request as agy 1.5.30 makes before a Pi tool call. */
+let agyFrame: ((message: object) => void) | undefined;
 let hiddenReply: ((kind: "marker" | "staged", normalText: string) => PromptReply | undefined) | undefined;
 let permissions: object[];
 let cancels: number;
 let killOnPrompt: boolean;
-let imageFault: "missing" | "bad_jpeg" | "foreign_path" | "auth_or_consent" | "quota" | "refusal" | "ambiguous" | undefined;
+let imageFault: "missing" | "bad_jpeg" | "foreign_path" | "rewritten_prompt" | "auth_or_consent" | "quota" | "refusal" | "ambiguous" | undefined;
 let imageArgsSeen: any[];
 let searchQueries: boolean;
 const tinyJpeg = encode({ data: Buffer.alloc(2 * 3 * 4), width: 2, height: 3 }).data;
@@ -73,6 +83,7 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
     ...(model === oss ? [] : [{ id: "thought_level", currentValue: "high", options: [{ value: "high" }] }]),
   ];
   const frame = (message: object) => proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+  agyFrame = frame;
   proc.stdin.on("data", (data) => {
     const { method, id, params, result } = JSON.parse(data.toString());
     if (id === "permission") { permissions.push(result); return; }
@@ -120,6 +131,7 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
           update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
         } else {
           if (imageFault === "foreign_path") args.ImagePaths = ["/private/reference.jpg"];
+          if (imageFault === "rewritten_prompt") args.Prompt = `${args.Prompt}, but in red`;
           update({ sessionUpdate: "tool_call", toolCallId: "image-1", name: "generate_image", rawInput: args, status: "in_progress" });
           const brain = join(appDataDir(), "brain", FAKE_SESSION);
           mkdirSync(brain, { recursive: true });
@@ -188,7 +200,7 @@ beforeEach(() => {
   vi.mocked(watchAgyMemory).mockClear().mockReturnValue({
     describeKill: signal => `agy was killed (signal ${signal}; last observed RSS unavailable)`,
   });
-  setAgyCatalog([...FALLBACK_FAMILIES, familyRow({ id: oss, name: oss, effortLevels: [] })]);
+  setAgyCatalog([...TEST_FAMILIES, familyRow({ id: oss, name: oss, effortLevels: [] })]);
 });
 
 afterEach(async () => {
@@ -196,8 +208,16 @@ afterEach(async () => {
   await Promise.all(live.map((cli) => cli.retire()));
   await stopHandoffBroker();
   vi.unstubAllEnvs();
-  setAgyCatalog(FALLBACK_FAMILIES);
+  setAgyCatalog(TEST_FAMILIES);
   rmSync(cwd, { recursive: true, force: true });
+});
+
+it("removes its abort listener from Pi's signal when the episode ends", async () => {
+  const controller = new AbortController();
+  const output = await streamViaAcp({ id: hydrogen, provider: "pi-agy-tether" } as any,
+    { messages: [{ role: "user", content: "Say OK." }] } as any, { cwd, signal: controller.signal }).result();
+  expect(output.stopReason).toBe("stop");
+  expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
 });
 
 it("opens a custom-agent session using only documented ACP parameters", async () => {
@@ -213,6 +233,9 @@ describe("native image tool over ACP", () => {
     const ctx = { model: { provider: "pi-agy-tether", id: hydrogen }, sessionManager: { getSessionId: () => "pi-image" } };
     const result = await tool.execute("call", { prompt: "A white image", aspectRatio: "1:1" }, undefined, undefined, ctx);
     expect(result.isError).not.toBe(true);
+    // The model gets the verified image itself, not only its description.
+    expect(result.content.map((block: any) => block.type)).toEqual(["text", "image"]);
+    expect(result.content[1]).toEqual({ type: "image", data: tinyJpeg.toString("base64"), mimeType: "image/jpeg" });
     expect(entries).toEqual([["pi-agy-tether:conversation",
       { piSessionId: "pi-image", conversationId: FAKE_SESSION, agyVersion: expect.any(String), timestamp: expect.any(String) }]]);
   });
@@ -251,7 +274,7 @@ describe("native image tool over ACP", () => {
   });
 
   it.each([
-    ["missing", "no_image"], ["bad_jpeg", "no_image"], ["foreign_path", "ambiguous"],
+    ["missing", "no_image"], ["bad_jpeg", "no_image"], ["foreign_path", "ambiguous"], ["rewritten_prompt", "ambiguous"],
     ["auth_or_consent", "auth_or_consent"], ["quota", "quota"], ["refusal", "refusal"], ["ambiguous", "ambiguous"],
   ] as const)("does not retry %s, reports %s", async (fault, code) => {
     imageFault = fault;
@@ -1140,4 +1163,158 @@ describe("versioned agent proof over ACP", () => {
       await cli.retire();
     }
   });
+});
+
+describe("long Pi tool results through agy", () => {
+  const model = { id: hydrogen, provider: "pi-agy-tether" } as any;
+  const user = { role: "user", content: "Read big.txt.", timestamp: 1 };
+  const options = { cwd: "", reasoning: "high", sessionId: "pages", prepareMcp: async () => ({
+    tools: [{ name: "read", description: "Read a file", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
+    handoffSocket: await startHandoffBroker(),
+  }) } as any;
+
+  /** What agy's MCP server does: one tools/call over the tether's handoff socket. */
+  function mcpCall(name: string, args: object): Promise<any> {
+    const [, , socketPath, session, secretPath] = (sessionNewParams.at(-1) as any).mcpServers[0].args;
+    const secret = readFileSync(secretPath, "utf8").trim();
+    return new Promise((resolve, reject) => {
+      const socket = connect(socketPath, () => socket.write(`${JSON.stringify({ type: "call", session, secret, name, arguments: args })}\n`));
+      let buffer = "";
+      socket.setEncoding("utf8");
+      socket.on("data", chunk => { buffer += chunk; });
+      socket.on("end", () => resolve(JSON.parse(buffer)));
+      socket.on("error", reject);
+    });
+  }
+
+  it("puts the witnessed inference's counters on the first tool-use message", async () => {
+    version = "1.5.30";
+    options.cwd = cwd;
+    const dir = join(appDataDir(), "conversations");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });   // the tether refuses a home others can read
+    const db = new DatabaseSync(join(dir, `${FAKE_SESSION}.db`));
+    try {
+      db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)");
+      const toolCallId = "acp-read-1";
+      const rawInput = { ServerName: "pi", ToolName: "read", Arguments: { path: "a.txt" } };
+      promptReply = (_update, end) => {
+        void (async () => {
+          // The fake answers on the same tick as the prompt write; real agy cannot.
+          await new Promise(resolve => setImmediate(resolve));
+          // agy's own records: the inference that asked for read (input 1277, output 131, thoughts 92), then its tool step.
+          const counts = [16, ...[1277 & 127 | 128, 1277 >> 7], 24, 131 & 127 | 128, 131 >> 7, 72, 92];
+          db.prepare("INSERT INTO steps VALUES(?,?,?)").run(1, 15, pbInference(1, 0, Buffer.from([74, counts.length, ...counts]).toString("hex"), FAKE_SESSION));
+          db.prepare("INSERT INTO steps VALUES(?,?,?)").run(2, 132, pbTool(2, 0, toolCallId, "call_mcp_tool", FAKE_SESSION));
+          const asked = permissions.length;
+          agyFrame!({ id: "permission", method: "session/request_permission", params: { sessionId: FAKE_SESSION, toolCall: { name: "call_mcp_tool", toolCallId, rawInput } } });
+          while (permissions.length === asked) await new Promise(resolve => setTimeout(resolve, 5));
+          await mcpCall("read", { path: "a.txt" });
+          end();
+        })();
+      };
+      const first = await streamViaAcp(model, { messages: [user] }, options).result();
+      expect(first.errorMessage).toBeUndefined();
+      expect(first.stopReason).toBe("toolUse");
+      expect(first.usage).toMatchObject({ input: 1277, output: 131, reasoning: 92, availability: "reported" });
+      expect((first.usage as any).transport).toMatchObject({ basis: "agy-step-db", totalTokens: 1408 });
+      const call = first.content.find((block: any) => block.type === "toolCall") as any;
+      const toolResult = { role: "toolResult", toolCallId: call.id, toolName: "read", content: [{ type: "text", text: "a" }], isError: false, timestamp: 2 };
+      await streamViaAcp(model, { messages: [user, first, toolResult] }, options).result();
+    } finally { db.close(); }
+  });
+
+  it("delivers a long result as pages agy reads back whole, without a second Pi tool call", async () => {
+    version = "1.5.30";
+    options.cwd = cwd;
+    const body = "line é ✓ 🦉\n".repeat(2_500);
+    const delivered: string[] = [];
+    const events: any[] = [];
+    options.recordResultPage = (event: unknown) => events.push(event);
+    promptReply = (update, end) => {
+      void (async () => {
+        let result = await mcpCall("read", { path: "big.txt" });
+        delivered.push(result.content[0].text);
+        const handle = /"handle":"([0-9a-f]+)"/.exec(result.content[0].text)?.[1];
+        for (let page = 2; handle && !/End of result\.\]$/.test(result.content[0].text); page++) {
+          result = await mcpCall(PAGE_TOOL, { handle, page });
+          delivered.push(result.content[0].text);
+        }
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "READ ALL" } });
+        end();
+      })();
+    };
+    const first = await streamViaAcp(model, { messages: [user] }, options).result();
+    expect(first.stopReason).toBe("toolUse");
+    const call = first.content.find((block: any) => block.type === "toolCall") as any;
+    expect(call).toMatchObject({ name: "read", arguments: { path: "big.txt" } });
+    const toolResult = { role: "toolResult", toolCallId: call.id, toolName: "read", content: [{ type: "text", text: body }], isError: false, timestamp: 2 };
+    const second = await streamViaAcp(model, { messages: [user, first, toolResult] }, options).result();
+    expect(second.content).toEqual([{ type: "text", text: "READ ALL" }]);
+    expect(second.content.some((block: any) => block.type === "toolCall")).toBe(false);
+    expect(delivered.length).toBeGreaterThan(2);
+    for (const page of delivered) expect(Buffer.byteLength(page)).toBeLessThanOrEqual(PAGE_BYTES);
+    expect(delivered.map(page => page.replace(/\n\n\[read result page \d+ of \d+ [^\]]*\]$/, "")).join("")).toBe(body);
+    const bytes = Buffer.byteLength(body), pages = delivered.length;
+    expect(events).toEqual([
+      { event: "paged", toolCallId: call.id, tool: "read", bytes, pages },
+      ...Array.from({ length: pages - 1 }, (_, i) => ({ event: "read", toolCallId: call.id, tool: "read", bytes, pages, page: i + 2 })),
+    ]);
+    expect(readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8"))
+      .toContain(`agy receives read's ${Buffer.byteLength(body)}-byte result as ${delivered.length} pages`);
+  });
+});
+
+function mcp(server:any, method:string, params:object={}) :Promise<any>{
+  return new Promise((resolve,reject)=>{
+    const child=spawn(server.command,server.args,{stdio:['pipe','pipe','inherit']});
+    child.on('error',reject);child.on('exit',code=>reject(new Error(`MCP exited ${code} before response`)));
+    createInterface({input:child.stdout}).once('line',line=>{child.stdin.end();resolve(JSON.parse(line).result)});
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method,params})+'\n');
+  });
+}
+const defs=(...names:string[])=>names.map(name=>({name,inputSchema:{type:'object',properties:{}}}));
+const invoke=(server:any,name:string,args:object)=>mcp(server,'tools/call',{name,arguments:args});
+const lastServer=()=> (sessionNewParams.at(-1) as any).mcpServers[0];
+const pArg=(r:any)=>JSON.parse(/with (\{.*?\}) for/.exec(r.content[0].text)![1]!);
+const txt=(text:string)=>({type:'text' as const,text});
+const long=(tail:string)=>({content:[txt('x'.repeat(15000)+tail)]});
+const start=(cli:any)=>{blockRealPrompt=true;cli.sendPrompt(realPrompt)};
+function make(cli:any,name:string,tail:string){
+  const r=cli.pageResult.length===3?cli.pageResult(name,'original-'+name,long(tail)):cli.pageResult(name,long(tail));
+  return pArg(r.first);
+}
+const scalar=(n:number):number[]=>n<128?[n]:[(n&127)|128,...scalar(n>>7)];
+// Review reproduction: a page fetch's step must reach the turn totals once.
+it.each([false,true])('page fetches keep spend whole (a later Pi tool call: %s)',async(second)=>{
+ version='1.5.30';const handoffSocket=await startHandoffBroker();
+ const cli=await open(hydrogen,{tools:defs('read'),handoffSocket});start(cli);
+ const dir=join(cwd,'conversations');mkdirSync(dir);
+ const db=new DatabaseSync(join(dir,FAKE_SESSION+'.db'));
+ try {
+ db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)');
+ const insert=db.prepare('INSERT INTO steps VALUES(?,?,?)');
+ const observed:number[]=[];
+ (cli as any).promptUsage=PromptUsage.begin(cwd,FAKE_SESSION,version,e=>observed.push(...e.rows.map(r=>r.input!+r.output!)));
+ const turns:number[]=[];
+ cli.attach({onHandoffCall:(msg:any)=>{turns.push(cli.handoffUsage(msg.arguments.path==='catalog'?1408:2445,msg.piCallId).totalTokens);cli.deliverHandoffResult(msg.piCallId,{content:[txt('ok')]})},onUpdate(){},onPromptResult(){},onClose(){},onFatal(){},onResultPage(){}} as any);
+ const infer=(idx:number,input:number,output:number,thought:number)=>{
+  const data=[16,...scalar(input),24,...scalar(output),72,...scalar(thought)];
+  insert.run(idx,15,pbInference(idx,(idx-1)/2,Buffer.from([74,data.length,...data]).toString('hex'),FAKE_SESSION));
+ };
+ const call=async(idx:number,name:string,args:object)=>{
+  const toolCallId='id-'+idx;
+  insert.run(idx,132,pbTool(idx,(idx-2)/2,toolCallId,'call_mcp_tool',FAKE_SESSION));
+  expect(cli.decidePermission({sessionId:FAKE_SESSION,toolCall:{name:'call_mcp_tool',toolCallId,rawInput:{ToolName:name,ServerName:'pi',Arguments:args}}}).outcome).toBe('allowed');
+  expect((await invoke(lastServer(),name,args)).isError).not.toBe(true);
+ };
+ infer(1,1277,131,92);await call(2,'read',{path:'catalog'});
+ infer(3,2130,121,62);await call(4,PAGE_TOOL,make(cli,'read','tail'));
+ if(second){infer(5,2379,66,24);await call(6,'read',{path:'receipt'})}
+ infer(second?7:5,2476,59,48);
+ const total=second?8639:6194;
+ turns.push(cli.terminalUsage({inputTokens:second?8262:5883,outputTokens:second?377:311,totalTokens:total,cachedReadTokens:0,cachedWriteTokens:0,thoughtTokens:second?226:202},2535).totalTokens);
+ console.log('step counters',observed,'turn counters',turns,'ACP terminal',total);
+ expect(observed.reduce((a,b)=>a+b,0)).toEqual(total);
+ expect(turns.reduce((a,b)=>a+b,0)).toEqual(total);
+ }finally{db.close()}
 });

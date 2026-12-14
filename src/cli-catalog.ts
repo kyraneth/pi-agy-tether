@@ -97,15 +97,6 @@ export function familyRow(offered: OfferedFamily): AgyFamily {
   };
 }
 
-/** Provisional choices only: live ACP readback still verifies availability. */
-const FALLBACK: OfferedFamily[] = [
-  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", effortLevels: ["low", "medium", "high", "xhigh"] },
-  { id: "gemini-4-neon", name: "Gemini 4 Neon", effortLevels: ["low", "medium", "high", "xhigh"] },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", effortLevels: ["low", "medium", "high"] },
-];
-
-export const FALLBACK_FAMILIES: readonly AgyFamily[] = FALLBACK.map(familyRow);
-
 /**
  * Group agy's per-effort variant list into one row per family.
  *
@@ -167,13 +158,14 @@ export function familiesFromSessionNew(opened: unknown): AgyFamily[] {
 }
 
 /**
- * The catalog Pi has registered in this process. Starts as the fallback so a
- * turn that somehow runs before discovery still has an honest answer.
+ * The catalog Pi has registered in this process: only families agy itself
+ * offered. It starts empty; a start that cannot learn agy's list offers no
+ * models rather than a guessed one.
  */
-let catalog: readonly AgyFamily[] = FALLBACK_FAMILIES;
+let catalog: readonly AgyFamily[] = [];
 
 export function setAgyCatalog(families: readonly AgyFamily[]): void {
-  catalog = families.length > 0 ? families : FALLBACK_FAMILIES;
+  catalog = families;
 }
 
 export function agyFamilies(): readonly AgyFamily[] {

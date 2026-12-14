@@ -12,7 +12,7 @@ import { registerTetherUsage } from "pi-tether-core/usage";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { streamViaAcp } from "./src/provider.js";
-import { agyModels, setAgyCatalog } from "./src/cli-catalog.js";
+import { agyFamilies, agyModels, setAgyCatalog } from "./src/cli-catalog.js";
 import { probeStartup, startupCatalog, writeCachedFamilies } from "./src/model-discovery.js";
 import { registerLoginCommand } from "./src/login-command.js";
 import { cliStatusLine, recordStatus, signInLines, writeSignInRecord } from "./src/cli-status.js";
@@ -25,7 +25,8 @@ import { rewriteOverflowMessage } from "./src/overflow.js";
 import { piContext } from "./src/pi-context.js";
 import type { ToolDefinition } from "./src/mcp-config.js";
 import { PROVIDER_ID } from "./src/event-bridge.js";
-import { RESULT_NOTICE_ENTRY, strictTransport, transportDoctor, type ResultLossNotice } from "./src/degradations.js";
+import { errorCode, logTransportFact, RESULT_NOTICE_ENTRY, strictTransport, transportDoctor, type ResultLossNotice } from "./src/degradations.js";
+import { RESULT_PAGE_ENTRY, type ResultPageEvent } from "./src/result-pages.js";
 import {
   NATIVE_SEARCH_ENTRY, NATIVE_SEARCH_NOTICE, NATIVE_SEARCH_NOTICE_ENTRY, nativeSearchEnabled, nativeSearchLabel,
   type NativeSearchQuery, type NativeSearchSurface,
@@ -51,6 +52,13 @@ async function ensureHandoffSocket(): Promise<string> {
   return handoffSocket;
 }
 
+/**
+ * Shown when a session starts with no agy models. A headless run that names an
+ * agy model fails in Pi's model lookup before any session starts, so it only
+ * sees Pi's "Model … not found".
+ */
+const NO_MODELS_NOTICE = "offers no models: agy did not return its model list (the tether's agy home may not be signed in, or agy could not start). Run /agy-login, then choose a model in /model.";
+
 /** Deliver actionable events in the UI, or to stderr without a UI. */
 function notifyPi(ctx: { hasUI: boolean; ui: { notify: (message: string, type: "warning") => void } } | undefined, message: string): void {
   if (ctx?.hasUI) ctx.ui.notify(`pi-agy-tether: ${message}`, "warning");
@@ -60,6 +68,7 @@ function notifyPi(ctx: { hasUI: boolean; ui: { notify: (message: string, type: "
 export default async function (pi: ExtensionAPI) {
   let notify: (message: string) => void = (message) => notifyPi(undefined, message);
   let recordResultNotice: ((notice: ResultLossNotice) => void) | undefined;
+  let recordResultPage: ((event: ResultPageEvent) => void) | undefined;
   let recordConversation: ((conversationId: string, agyVersion: string) => void) | undefined;
   const { captureStepRecorder } = registerTetherUsage(pi, PROVIDER_ID);
   let search: NativeSearchSurface | undefined;
@@ -69,8 +78,15 @@ export default async function (pi: ExtensionAPI) {
     pi.registerEntryRenderer(NATIVE_SEARCH_NOTICE_ENTRY, () => new Text(NATIVE_SEARCH_NOTICE, 1, 0));
     pi.registerEntryRenderer<NativeSearchQuery>(NATIVE_SEARCH_ENTRY, (entry) => entry.data ? new Text(nativeSearchLabel(entry.data), 1, 0) : undefined);
   }
+  // Set once agy has been asked for its list; a missing binary has its own error.
+  let catalogAsked = false;
+  let noModelsNoticed = false;
   pi.on("session_start", (_event, ctx) => {
     notify = (message) => notifyPi(ctx, message);
+    if (!noModelsNoticed && catalogAsked && agyFamilies().length === 0) {
+      noModelsNoticed = true;
+      notify(NO_MODELS_NOTICE);
+    }
     const sessionId = ctx.sessionManager.getSessionId();
     const entries = ctx.sessionManager.getEntries();
     if (displayNativeSearch) {
@@ -92,6 +108,13 @@ export default async function (pi: ExtensionAPI) {
       search = surface;
     }
     recordResultNotice = (notice) => pi.appendEntry(RESULT_NOTICE_ENTRY, { ...notice, sessionId });
+    recordResultPage = (event) => {
+      try {
+        pi.appendEntry(RESULT_PAGE_ENTRY, { ...event, sessionId });
+      } catch (error) {
+        logTransportFact(`Pi's journal did not record a ${event.event} result-page event for ${event.tool} (error code ${errorCode(error)}); the transport log keeps it.`, { repeat: true });
+      }
+    };
     recordConversation = (conversationId, agyVersion) =>
       pi.appendEntry(CONVERSATION_ENTRY, conversationRecord(sessionId, conversationId, agyVersion));
   });
@@ -112,6 +135,7 @@ export default async function (pi: ExtensionAPI) {
     // read what it answered (src/model-discovery.ts).
     const startup = await startupCatalog();
     setAgyCatalog(startup.families);
+    catalogAsked = true;
 
     const streamFn = (
       model: Parameters<typeof streamViaAcp>[0],
@@ -123,6 +147,7 @@ export default async function (pi: ExtensionAPI) {
         ...options,
         notify,
         recordResultNotice,
+        recordResultPage,
         recordConversation,
         recordUsageObservation(observation) {
           const { conversationId, baselineIdx, phase, confidence, rows, acpContextTokens, acpTerminalUsage } = observation;

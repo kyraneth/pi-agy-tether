@@ -1,9 +1,10 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tetherHome } from "./data-dir.js";
+import { PAGE_BYTES, PAGE_TOOL } from "./result-pages.js";
 
 export const GENERATION_CONTROLS_FACT = "ACP does not carry Pi's temperature, maxTokens, or toolChoice.";
-export const RESULT_FRAMING_FACT = "On measured older builds, agy adds Created At and Completed At timestamps to single-text Pi tool results; 1.5.24 did not.";
+export const RESULT_FRAMING_FACT = "agy adds Created At and Completed At timestamps to Pi tool results on every measured build except 1.5.24.";
 export const TOOL_CATALOG_FACT = "agy cannot verify the exact Pi tool catalog; it can omit or rewrite Pi declarations and add native tools.";
 export const EMPTY_CATALOG_FACT = "agy cannot verify an empty tool catalog; native tools may still be offered.";
 
@@ -40,7 +41,7 @@ export function transportDoctor(): string {
     `Strict mode: ${strictTransport() ? "on" : "off"}.`,
     "When present, agy moves Pi's ‘running inside Pi’ line and <docs> text to the first user prompt to work around the gateway.",
     TOOL_CATALOG_FACT, EMPTY_CATALOG_FACT, GENERATION_CONTROLS_FACT, RESULT_FRAMING_FACT,
-    "agy cannot verify intact tool-result delivery. Known clipping is reported with byte counts; Pi keeps full results.",
+    `agy does not deliver long tool results whole, so text results over ${PAGE_BYTES.toLocaleString("en-US")} bytes reach it as pages the model reads with ${PAGE_TOOL}. Pi keeps full results. Results that include an image are not paged, and their delivery is not verified.`,
     `Route diagnostics (when writable): ${transportLogPath()}`,
   ].join("\n");
 }
@@ -73,15 +74,20 @@ export function transportNotice(
 
 // Measured single-text MCP reads: on 1.5.16 and 1.5.23, 10,162 raw bytes
 // plus timestamps fit and 10,163 clipped. On 1.5.24, timestamps are absent:
-// 10,240 fit and 10,241 clipped. The 30,035-byte probe clipped on all listed
-// builds, and the rendered excerpt can be slightly smaller than the cap.
+// 10,240 fit and 10,241 clipped. The 30,035-byte probe clipped on all those
+// builds, and the rendered excerpt can be slightly smaller than the cap. On
+// 1.5.30 the timestamps return but do not count: 10,240 raw bytes arrive whole
+// and 10,241 are replaced by a link to a private file, whole result not per
+// block. Long text results are paged (result-pages.ts); this covers the rest.
 const RENDERED_TEXT_LIMIT_BYTES = 10_240;
 const measuredTimestampBytes: ReadonlyMap<string, number> = new Map([
   ["1.5.12", 78],
   ["1.5.16", 78],
   ["1.5.23", 78],
   ["1.5.24", 0],
+  ["1.5.30", 0],
 ]);
+const replacedByLink: ReadonlySet<string> = new Set(["1.5.30"]);
 const formatBytes = new Intl.NumberFormat("en-US").format;
 
 export type ResultLossNotice = { message: string; surface: "log" | "screen" };
@@ -111,6 +117,11 @@ export function* resultLossNotices(
   if (block?.type !== "text") return;
   const bytes = Buffer.byteLength(block.text, "utf8");
   if (bytes + timestampBytes > RENDERED_TEXT_LIMIT_BYTES) {
-    yield { surface: "screen", message: `agy clipped ${tool} from ${formatBytes(bytes)} to a ${formatBytes(RENDERED_TEXT_LIMIT_BYTES)}-byte limit; Pi kept the full result.` };
+    yield {
+      surface: "screen",
+      message: replacedByLink.has(version)
+        ? `agy replaced ${tool}'s ${formatBytes(bytes)}-byte result with a file link the model cannot read (limit ${formatBytes(RENDERED_TEXT_LIMIT_BYTES)} bytes); Pi kept the full result.`
+        : `agy clipped ${tool} from ${formatBytes(bytes)} to a ${formatBytes(RENDERED_TEXT_LIMIT_BYTES)}-byte limit; Pi kept the full result.`,
+    };
   }
 }

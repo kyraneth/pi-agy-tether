@@ -1,7 +1,8 @@
+import { TEST_FAMILIES } from "./fixtures/families.js";
 import { describe, expect, it } from "vitest";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { FALLBACK_FAMILIES, agyFamilies, familyFor, setAgyCatalog } from "../src/cli-catalog.js";
+import { agyFamilies, familyFor, setAgyCatalog } from "../src/cli-catalog.js";
 import {
   readCachedFamilies,
   rememberOfferedFamilies,
@@ -78,7 +79,7 @@ describe("offered-model cache", () => {
   });
 
   it("does not accumulate the unreported-limits note across reads", () => {
-    const base = { ...FALLBACK_FAMILIES[0]!, id: "gemini-5-nova", name: "Gemini 5 Nova" };
+    const base = { ...TEST_FAMILIES[0]!, id: "gemini-5-nova", name: "Gemini 5 Nova" };
     writeCachedFamilies([{ ...base, limitsReported: false }]);
     const first = readCachedFamilies()![0]!;
     writeCachedFamilies([first]);
@@ -91,7 +92,7 @@ describe("offered-model cache", () => {
     rememberOfferedFamilies(offered());
     expect(familyFor("gemini-4-neon")).toBeDefined();
     expect(agyFamilies().map((f) => f.id)).toEqual(expectedIds);
-    setAgyCatalog(FALLBACK_FAMILIES);
+    setAgyCatalog(TEST_FAMILIES);
   });
 });
 
@@ -105,14 +106,10 @@ describe("startup catalog", () => {
     expect(image).toBeUndefined(); // Cached families do not vouch for this binary.
   });
 
-  it("falls back to the three families when nothing can be read", async () => {
+  it("offers no models when neither the cache nor agy answers", async () => {
     process.env.PI_AGY_TETHER_CLI = "/nonexistent/agy";
     const { families } = await startupCatalog();
-    expect(families.map((f) => f.id)).toEqual([
-      "gemini-4-hydrogen",
-      "gemini-4-neon",
-      "claude-sonnet-5-5",
-    ]);
+    expect(families).toEqual([]);
     // Nothing was learned, so nothing is cached and the next start tries again.
     expect(readCachedFamilies()).toBeUndefined();
   });

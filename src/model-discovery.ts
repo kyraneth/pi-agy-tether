@@ -11,8 +11,9 @@
  * - later starts read the cache, so they stay instant and work offline;
  * - every real ACP session refreshes it from its own `session/new`.
  *
- * A missing, unreadable or unexpected cache contributes nothing: the fallback
- * families are registered instead. This file is not a credential — it holds
+ * A missing, unreadable or unexpected cache contributes nothing. When neither
+ * the cache nor agy answers, the tether offers no models: it never registers a
+ * guessed list. This file is not a credential — it holds
  * model ids, names and effort levels.
  */
 
@@ -21,7 +22,6 @@ import { dirname } from "node:path";
 import { AcpClient, CLIENT_CAPABILITIES, CLIENT_INFO } from "./acp-client.js";
 import {
   AGY_EFFORTS,
-  FALLBACK_FAMILIES,
   familiesFromSessionNew,
   familyRow,
   setAgyCatalog,
@@ -129,15 +129,15 @@ export async function probeStartup(catalog: boolean, signal?: AbortSignal): Prom
 }
 
 /**
- * The catalog for this process: the cache, else one probe, else the fallback.
- * Never throws and never leaves the process without a catalog.
+ * The catalog for this process: the cache, else one probe, else nothing.
+ * Never throws.
  */
 export async function startupCatalog(): Promise<{ families: readonly AgyFamily[]; image?: boolean }> {
   const cached = readCachedFamilies();
   if (cached) return { families: cached };
   const { families, image } = await probeStartup(true);
   if (families.length) writeCachedFamilies(families);
-  return { families: families.length ? families : FALLBACK_FAMILIES, image };
+  return { families, image };
 }
 
 /**
@@ -150,5 +150,5 @@ export function rememberOfferedFamilies(opened: unknown): readonly AgyFamily[] {
     setAgyCatalog(families);
     writeCachedFamilies(families);
   }
-  return families.length > 0 ? families : FALLBACK_FAMILIES;
+  return families;
 }

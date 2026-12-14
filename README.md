@@ -58,7 +58,7 @@ Set these optional environment variables before starting Pi.
 | `PI_AGY_TETHER_IMAGE_TOOL=1` | Add `agy_generate_image` for image generation and editing. |
 | `PI_AGY_TETHER_STRICT=1` | Refuse native search, prompt changes, ignored controls and unverified tool lists or result delivery. **This blocks ordinary prompts** because `agy` can’t verify the tool list; `/agy-login`, `/agy-cli` and `/agy-doctor` still work. |
 
-The image tool runs separately without Pi tools and saves verified JPEGs. For edits, pass up to three `inputImages` from the same session’s artifact folder. The image model isn’t reported. **Don’t automatically retry an unconfirmed request** — the image may already exist.
+The image tool runs separately without Pi tools and saves verified JPEGs. For edits, pass up to three `inputImages` from the same session’s artifact folder. The image model isn’t reported. If `agy` changes your prompt, name, paths or ratio, the request fails and Pi receives no image. **Don’t automatically retry an unconfirmed request** — the image may already exist.
 
 ### Details
 
@@ -68,7 +68,7 @@ The image tool runs separately without Pi tools and saves verified JPEGs. For ed
 
 ## Models
 
-Pi starts with a saved or fallback list. Each new session checks your selection against the models and thinking levels `agy` offers. Pi refuses unsupported levels rather than switching to a different one. Fixed-effort models have no thinking selector.
+Pi starts with the list agy last offered, or asks agy once. If agy offers no list (for example, the tether's home is not signed in), the tether offers no models; it never shows a built-in guess. An interactive Pi says so at start. A headless `pi -p --model pi-agy-tether/…` only reports Pi's "Model … not found". Either way, run `/agy-login` in an interactive Pi (not Pi's own `/login`), then choose a model. Each new session checks your selection against the models and thinking levels `agy` offers. Pi refuses unsupported levels rather than switching to a different one. Fixed-effort models have no thinking selector.
 
 Both the model and your installed client must support images. Text-only models reject the message rather than silently dropping attachments.
 
@@ -77,7 +77,7 @@ Both the model and your installed client must support images. Text-only models r
 - **Tokens:** Context size tells you how full the conversation is, not how many tokens you spent. The tether checks local `agy` records without changing them. Pi keeps available counts and flags discrepancies and unverified versions, including 1.5.30. If it can’t match usage to a tool call, that call’s count stays unknown.
 - **Cost:** Chat costs are estimates at Pi’s API list prices, not subscription charges. Without a rate or any counts Pi can price, cost is unknown. Pi marks estimates based on incomplete counts as partial. When `agy_generate_image` returns usage, it shows `0` for missing counts and cost, not a confirmed free request.
 - **Long conversations:** The tether splits long history and summary requests into parts. If one saved entry is too large, replay stops before sending the request. Pi keeps your history.
-- **Tools:** Antigravity may shorten long results. Pi keeps the full result and warns with byte counts on measured client versions (not yet verified on 1.5.30). It can’t verify that `agy` kept every tool definition intact.
+- **Tools:** Antigravity does not hand long tool results to the model: older versions cut out the middle, and 1.5.30 replaces anything over 10,240 bytes with a link the model cannot read. So the tether delivers a text result over 10,162 bytes (the largest size every measured version keeps whole) as pages. The model gets page 1 with a note, and can read the rest with the tether's `pi_tether_result_page` tool, which answers from the result Pi already holds and runs nothing again. Pi's journal keeps the one full result, plus a `pi-agy-tether:result-page` entry (no content) for the paging and for each page agy read, naming the Pi tool call. Results that include an image are not paged; the tether logs that it cannot verify their delivery. Pages serve only the prompt that produced them, and the steps agy spends reading them count in that turn's usage. The tether can’t verify that `agy` kept every tool definition intact.
 - **Service errors:** Capacity notices go to the log. After `NOT_FOUND`, the next turn starts a new session.
 - **Generation settings:** `agy` ignores `temperature`, `maxTokens` and `toolChoice`. Pi warns once per session if you set them.
 
@@ -100,7 +100,7 @@ This independent project isn’t affiliated with Google. [Google’s terms](http
 
 ## Versions
 
-**0.1.10** keeps available token counts even on unverified clients and records which `agy` conversations served Pi chats and image requests. [Changelog](https://github.com/kyraneth/pi-agy-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-agy-tether/releases)
+**0.1.11** delivers long tool results whole as pages, offers only the models `agy` actually offers, and refuses image requests whose prompt `agy` changed. [Changelog](https://github.com/kyraneth/pi-agy-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-agy-tether/releases)
 
 Part of the Pi tether family:
 

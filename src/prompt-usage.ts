@@ -342,6 +342,16 @@ export class PromptUsage {
   // Used only to check completeness, never as that row's spend or identity.
   private boundOccupancy = new Map<number, number>();
   private seenToolCallIds = new Set<string>();
+  /**
+   * Tool calls the tether answered itself inside agy's turn (result pages).
+   * Their inference steps belong to no Pi tool call, so the next Pi boundary
+   * carries them once.
+   */
+  private internalCalls: { toolCallId: string; toolName?: string }[] = [];
+
+  internal(witness: HandoffWitness): void {
+    if (witness.toolCallId) this.internalCalls.push({ toolCallId: witness.toolCallId, toolName: witness.toolName });
+  }
   private unanchoredCalls: PendingWitness[] = [];
   private handoffs = 0;
   private lastExecutionIdx?: number;
@@ -534,8 +544,14 @@ export class PromptUsage {
       return unknown("witnessed inference has no decodable counters");
     }
     const mismatch = inference.counts.totalTokens !== contextTokens;
-    const gap = inferences(rows).some(row => row.idx > previous && row.idx < inference.idx);
-    return finish(inference.counts,
+    // Steps between the previous boundary and this one are carried here only
+    // when each made a witnessed internal call (a result page): then they are
+    // this turn's spend, counted once. Anything else stays a flagged gap.
+    const between = inferences(rows).filter(row => row.idx > previous && row.idx < inference.idx);
+    const internal = new Set(this.internalCalls.map(call => bindToolCall(rows, this.sessionId, call)?.inference.idx));
+    const carried = between.length > 0 && between.every(row => internal.has(row.idx) && row.counts?.present);
+    const gap = between.length > 0 && !carried;
+    return finish(carried ? sumRows([...between, inference]) : inference.counts,
       [gap ? "additional inference rows are not attributed to this handoff" : null,
         mismatch ? "step total differs from available ACP context occupancy" : null].filter(Boolean).join("; ") || null,
       mismatch ? { contextTokens: { agyStep: inference.counts.totalTokens, acp: contextTokens ?? null } } : undefined);

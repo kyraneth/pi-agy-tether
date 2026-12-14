@@ -36,6 +36,7 @@ import {
   EMPTY_CATALOG_FACT, GENERATION_CONTROLS_FACT, RESULT_FRAMING_FACT, TOOL_CATALOG_FACT,
   logTransportFact, resultLossNotices, strictTransport, transportNotice, type ResultLossNotice,
 } from "./degradations.js";
+import type { ResultPageEvent } from "./result-pages.js";
 import { TurnLimitError, type TurnPlan } from "./turn-budget.js";
 import { allowSearchArgs, nativeSearchEnabled, type NativeSearchSurface } from "./native-search.js";
 import type { RecordUsageObservation } from "./prompt-usage.js";
@@ -47,6 +48,8 @@ export type StreamViaAcpOptions = SimpleStreamOptions & {
   notify?: (message: string) => void;
   /** Record every result disclosure in Pi’s journal, including suppressed repeats. */
   recordResultNotice?: (notice: ResultLossNotice) => void;
+  /** Record a paged Pi result, or a page agy read, in Pi's journal. */
+  recordResultPage?: (event: ResultPageEvent) => void;
   recordUsageObservation?: RecordUsageObservation;
   /** Record which agy conversation serves this Pi session (ids only). */
   recordConversation?: (conversationId: string, agentVersion: string) => void;
@@ -411,6 +414,7 @@ export function streamViaAcp(
         signal: options?.signal,
         onProcessEvent: (message) => notice(message),
         onConversation: options?.recordConversation,
+        onResultPage: options?.recordResultPage,
         replayMessages: messages,
         ...(nativeSearch ? { nativeTool: "search_web", allowNativeArgs: allowSearchArgs, onNativeSearch: options?.search?.record } : {}),
       });
@@ -627,6 +631,13 @@ export function streamViaAcp(
         throw error;
       }
       logTransportFact(RESULT_FRAMING_FACT);
+      results = results.map(({ id, tool, result }) => {
+        const paged = live.pageResult(tool, id, result);
+        if (!paged) return { id, tool, result };
+        logTransportFact(`agy receives ${tool}'s ${paged.event.bytes}-byte result as ${paged.event.pages} pages; Pi kept the full result.`, { repeat: true });
+        options?.recordResultPage?.(paged.event);
+        return { id, tool, result: paged.first };
+      });
       for (const { tool, result } of results) {
         for (const loss of resultLossNotices(live.agentVersion, tool, result)) {
           options?.recordResultNotice?.(loss);

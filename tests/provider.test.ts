@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { TEST_FAMILIES } from "./fixtures/families.js";
+import { afterEach, describe, expect, it , beforeEach} from "vitest";
 import { toHandoffResult } from "../src/provider.js";
 
-import { FALLBACK_FAMILIES, familyRow, setAgyCatalog } from "../src/cli-catalog.js";
+import { familyRow, setAgyCatalog } from "../src/cli-catalog.js";
 
-afterEach(() => setAgyCatalog(FALLBACK_FAMILIES));
+beforeEach(() => setAgyCatalog(TEST_FAMILIES));
+afterEach(() => setAgyCatalog([]));
 
 const vision = "gemini-4-hydrogen";
 

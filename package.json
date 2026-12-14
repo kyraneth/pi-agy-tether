@@ -1,6 +1,6 @@
 {
   "name": "pi-agy-tether",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Use your Google Antigravity subscription in Pi through the official agy ACP server while Pi keeps your prompt, tools, and history.",
   "main": "index.ts",
   "keywords": [

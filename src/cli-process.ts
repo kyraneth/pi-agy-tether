@@ -71,6 +71,20 @@ import { watchNativeSearch, type NativeSearchSurface } from "./native-search.js"
 import { assertHistoricalReplayFits, assertWithinTurnLimit, planTurns, type TurnAssembly } from "./turn-budget.js";
 import { inspectVendorPrompt, VendorPromptFailure } from "./vendor-notices.js";
 import { errorCode, logTransportFact } from "./degradations.js";
+import { PAGE_TOOL, PAGE_TOOL_DEFINITION, ResultPages, type PagedResult, type ResultPageEvent } from "./result-pages.js";
+
+/**
+ * The tools agy is offered: Pi's, plus the tether's result-page tool whenever
+ * Pi offers any tool (a tool result can then be long). A Pi tool that already
+ * has the page tool's name keeps it, and results are then not paged.
+ */
+export function agyTools(tools: readonly ToolDefinition[]): readonly ToolDefinition[] {
+  return pagesOffered(tools) ? [...tools, PAGE_TOOL_DEFINITION] : tools;
+}
+
+function pagesOffered(tools: readonly ToolDefinition[]): boolean {
+  return tools.length > 0 && !tools.some(({ name }) => name === PAGE_TOOL);
+}
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -148,6 +162,8 @@ export interface OpenInput {
   onProcessEvent?: (message: string) => void;
   /** agy created this conversation for the Pi session (ids only, never content). */
   onConversation?: (conversationId: string, agentVersion: string) => void;
+  /** Record a page agy read in Pi's journal, whether or not a Pi stream is attached. */
+  onResultPage?: (event: ResultPageEvent) => void;
 }
 
 const lifecycle = createLifecycleRevision();
@@ -246,6 +262,8 @@ export class CliProcess {
   private pending = new Map<string, HandoffInvocation>();
   private activeAcpCalls = new Map<string, { toolCallId: string; mcpName: string; piName: string; args: unknown }>();
   private handoffWitnesses = new Map<string, HandoffWitness>();
+  /** Pages of this prompt's long results; cleared when the prompt ends. */
+  private readonly resultPages = new ResultPages();
   private retiredReasons: string[] = [];
   private readonly getStderr: () => string;
   readonly describeKill: (signal: NodeJS.Signals) => string;
@@ -282,6 +300,24 @@ export class CliProcess {
     this.modelId = input.modelId;
   }
 
+  /** Pi's tools plus the tether's page tool, as declared to agy. */
+  get agyTools(): readonly ToolDefinition[] {
+    return agyTools(this.input.tools);
+  }
+
+  private get pagesOffered(): boolean {
+    return pagesOffered(this.input.tools);
+  }
+
+  /**
+   * The result agy's blocked call receives: a long text result becomes page 1
+   * of retained pages when this session offers the page tool.
+   */
+  pageResult(tool: string, toolCallId: string, result: HandoffResult): PagedResult | undefined {
+    if (!this.pagesOffered) return undefined;
+    return this.resultPages.page(tool, toolCallId, result);
+  }
+
   /**
    * Open a session: private config, login link and per-session agent recipe,
    * ACP initialize/new, model and effort with readback, and a marker turn
@@ -303,8 +339,9 @@ export class CliProcess {
         const cwd = input.imageWorkspace ?? privateWorkspace(sessionKey);
         writeWorkspaceHooks(cwd);
         input.signal?.throwIfAborted();
-        const toolsPath = writeToolSchema(sessionKey, input.tools);
-        const server = input.tools.length ? sessionMcpServer({
+        const offered = agyTools(input.tools);
+        const toolsPath = writeToolSchema(sessionKey, offered);
+        const server = offered.length ? sessionMcpServer({
           toolsPath,
           socketPath: input.handoffSocket,
           sessionId: sessionKey,
@@ -312,7 +349,7 @@ export class CliProcess {
         }) : undefined;
         const ownedRecipe = recipe = writeAgentRecipe({
           sessionKey, workspace: cwd, marker, systemPrompt: input.systemPrompt, mcpServer: server,
-          mcpToolNames: input.tools.map(({ name }) => name), nativeTool: input.nativeTool,
+          mcpToolNames: offered.map(({ name }) => name), nativeTool: input.nativeTool,
         });
         if (process.env.PI_AGY_TETHER_DUMP) {
           try {
@@ -513,7 +550,7 @@ export class CliProcess {
       instance.sessionId = sessionId;
       phase = "ready";
       live.add(instance);
-      if (server) registerHandoffTarget(sessionKey, instance, input.tools.map(({ name }) => name));
+      if (server) registerHandoffTarget(sessionKey, instance, instance.agyTools.map(({ name }) => name));
       recordStatus({
         agentVersion,
         agentName: ownedRecipe.name,
@@ -574,6 +611,7 @@ export class CliProcess {
     this.exitCode = code;
     this.exitSignal = signal;
     unregisterHandoffTarget(this.sessionKey);
+    this.resultPages.clear();
     if (this.retired) return; // retire() checkpoints after observing exit.
     live.delete(this);
     this.finalizeUsageEvidence();
@@ -594,7 +632,7 @@ export class CliProcess {
    */
   decidePermission(params: any): { outcome: "allowed" | "denied" } {
     const name = params?.toolCall?.name;
-    const request = piToolRequest(params?.toolCall, this.input.tools);
+    const request = piToolRequest(params?.toolCall, agyTools(this.input.tools));
     const piTool = request?.tool;
     const allowed = !this.retired && !this.stagedCapture && this.promptInFlight &&
       params?.sessionId === this.sessionId &&
@@ -675,6 +713,8 @@ export class CliProcess {
   private routeResult(result: AcpPromptResult): void {
     this.promptInFlight = false;
     this.turnActive = false;
+    // Pages serve the prompt that delivered them, not later prompts.
+    this.resultPages.clear();
     if (this.sink) this.sink.onPromptResult(result);
     else this.buffered.push({ type: "result", result });
   }
@@ -683,6 +723,24 @@ export class CliProcess {
   onHandoffCall(invocation: HandoffInvocation): void {
     if (!this.alive || this.stagedCapture || !this.promptInFlight) {
       invocation.respond({ content: [{ type: "text", text: "Pi is not accepting tool calls; tool not executed" }], isError: true });
+      return;
+    }
+    if (invocation.name === PAGE_TOOL && this.pagesOffered) {
+      // Answered here from the retained result: Pi already holds it whole and
+      // runs nothing again, so the turn does not return to Pi.
+      for (const [id, entry] of this.activeAcpCalls)
+        if (entry.piName === PAGE_TOOL && acpArgsMatch(entry.args, invocation.arguments)) {
+          this.activeAcpCalls.delete(id);
+          // Its inference step is this turn's spend; the next Pi boundary carries it.
+          this.promptUsage?.internal({ toolCallId: entry.toolCallId, toolName: entry.mcpName });
+          break;
+        }
+      const { result, event } = this.resultPages.read(invocation.arguments);
+      if (event) {
+        logTransportFact(`agy read page ${event.page} of ${event.pages} of a paged ${event.tool} result.`, { repeat: true });
+        this.input.onResultPage?.(event);
+      } else logTransportFact("agy asked for a result page that does not exist; it was told so.", { repeat: true });
+      invocation.respond(result);
       return;
     }
     this.pending.set(invocation.piCallId, invocation);
@@ -840,6 +898,7 @@ export class CliProcess {
     this.retiredReasons = reasons;
     recordStatus({ lastRetirement: reasons });
     unregisterHandoffTarget(this.sessionKey);
+    this.resultPages.clear();
     for (const [, call] of this.pending)
       call.respond({
         content: [

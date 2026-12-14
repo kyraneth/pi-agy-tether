@@ -116,7 +116,11 @@ export async function generateImage(params: ImageParams, sessionId: string, mode
       ...(images.length ? { ImagePaths: images } : {}) };
     const argsMatch = (tool: any): boolean => {
       const input = tool?.rawInput ?? tool?.args;
-      return input?.ImageName === imageName &&
+      // Exact equality: on every recorded live call (four on 1.5.16, one on
+      // 1.5.30) agy passed Pi's prompt through byte-identical. A harmless
+      // normalisation (say, trimmed whitespace) would also be refused, as a
+      // visible `ambiguous` error with nothing published, never silently.
+      return input?.Prompt === params.prompt && input?.ImageName === imageName &&
         JSON.stringify(input.ImagePaths ?? []) === JSON.stringify(images) &&
         (!params.aspectRatio || input.AspectRatio === params.aspectRatio);
     };
@@ -124,7 +128,7 @@ export async function generateImage(params: ImageParams, sessionId: string, mode
       imageWorkspace: work, modelId, tools: [], signature: "image", handoffSocket: "", signal,
       oneShot: true, nativeTool: TOOL, allowNativeArgs: argsMatch, onConversation,
       preflightProblem: text => classify(text)?.message,
-      systemPrompt: "You are an image-tool adapter. When given generate_image arguments, make one generate_image call using the supplied ImageName, ImagePaths and AspectRatio exactly. Do not use unlisted paths or any other tool. Do not call it again on failure. Then report briefly whether it succeeded.",
+      systemPrompt: "You are an image-tool adapter. When given generate_image arguments, make one generate_image call using the supplied Prompt, ImageName, ImagePaths and AspectRatio exactly. Do not use unlisted paths or any other tool. Do not call it again on failure. Then report briefly whether it succeeded.",
     });
     const live = cli;
     let text = "";
@@ -149,7 +153,7 @@ export async function generateImage(params: ImageParams, sessionId: string, mode
           if ((callId && callId !== update.toolCallId) ||
             ((update.rawInput || update.args || !callId) && !argsMatch(update)) ||
             typeof update.toolCallId !== "string" || !update.toolCallId) {
-            failAndCancel(new ImageFailure("ambiguous", "agy changed the image path, name, ratio or call identity. No retry was sent."));
+            failAndCancel(new ImageFailure("ambiguous", "agy changed the image prompt, path, name, ratio or call identity. No retry was sent."));
             return;
           }
           callId = update.toolCallId;

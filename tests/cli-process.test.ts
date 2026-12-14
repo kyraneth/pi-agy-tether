@@ -19,6 +19,18 @@ describe("eager MCP permission", () => {
   });
 });
 
+describe("native tool permission", () => {
+  it("allows only the one native tool the session declared, never another native name", () => {
+    const decide = (name: string) => CliProcess.prototype.decidePermission.call(
+      { sessionId: "bound", input: { tools: [], nativeTool: "search_web", allowNativeArgs: () => true }, promptInFlight: true },
+      { sessionId: "bound", toolCall: { name, rawInput: { query: "q" } } },
+    ).outcome;
+    expect(decide("search_web")).toBe("allowed");
+    expect(decide("generate_image")).toBe("denied");
+    expect(decide("read_url_content")).toBe("denied");
+  });
+});
+
 describe("agy 1.5.30 generic MCP permission", () => {
   function decide(rawInput: object, sessionId = "bound", flags: object = {}) {
     const self: any = { sessionId: "bound", input: { tools: [{ name: "read" }] }, promptInFlight: true, activeAcpCalls: new Map(), ...flags };

@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { TEST_FAMILIES } from "./fixtures/families.js";
+import { afterEach, describe, expect, it, vi , beforeEach} from "vitest";
 import { assertConfigApplied, configureSession, desiredConfig, verifyPromptConfig } from "../src/thinking-config.js";
 
-import { FALLBACK_FAMILIES, familiesFromOffered, setAgyCatalog } from "../src/cli-catalog.js";
+import { familiesFromOffered, setAgyCatalog } from "../src/cli-catalog.js";
 
-afterEach(() => setAgyCatalog(FALLBACK_FAMILIES));
+beforeEach(() => setAgyCatalog(TEST_FAMILIES));
+afterEach(() => setAgyCatalog([]));
 
 const options = (model: string, level: string) => [
   { id: "model", currentValue: model },
