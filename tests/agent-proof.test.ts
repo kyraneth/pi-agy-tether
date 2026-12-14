@@ -26,6 +26,8 @@ import { cliStatus } from "../src/cli-status.js";
 import { watchAgyMemory } from "../src/agy-memory.js";
 import type { PromptBlock } from "../src/pi-context.js";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
+import { assertTetherPrompt } from "pi-tether-core/description";
+import { RESULT_FRAMING_FACT, TOOL_CATALOG_FACT } from "../src/degradations.js";
 import capacity from "./fixtures/agy-capacity-notices.json";
 import quota from "./fixtures/agy-quota-notice.json";
 
@@ -1147,6 +1149,38 @@ describe("versioned agent proof over ACP", () => {
     const retry = await run([first, output, huge, { role: "user", content: "small retry" }]).result();
     expect(retry.stopReason).toBe("stop");
     expect(prompts).toEqual([[{ type: "text", text: "USER:" }, { type: "text", text: "hello" }], [{ type: "text", text: "USER:" }, { type: "text", text: "small retry" }]]);
+  });
+
+  it("verifies the declared moved text and tether instructions at the ACP boundary", async () => {
+    const retained = "Keep the café text and trailing spaces.  ";
+    const original = `You are an assistant running inside Pi.\n${retained}\n<docs>\n  Read these docs verbatim.  \n</docs>`;
+    const cli = await open(hydrogen, {
+      systemPrompt: original,
+      handoffSocket: await startHandoffBroker(),
+      tools: [{ name: "read", description: "Read a fixture", inputSchema: {} }],
+    });
+    const marker = recipe.match(/^Tether session marker: (PI_AGY_TETHER_[a-f0-9]+)\./m)?.[1];
+    expect(marker).toBeDefined();
+    await send(cli);
+    const first = prompts.at(-1)?.[0];
+    assertTetherPrompt(new URL("../", import.meta.url), {
+      original,
+      stagedSystem: recipe.replace(/^---\n[\s\S]*?\n---\n/, ""),
+      moved: {
+        pieces: [
+          { kind: "moved", text: "You are an assistant running inside Pi." },
+          { kind: "retained", text: retained },
+          { kind: "framing", text: "<docs>" },
+          { kind: "moved", text: "  Read these docs verbatim.  " },
+          { kind: "framing", text: "</docs>" },
+        ],
+        firstMessage: first?.type === "text" ? first.text : undefined,
+      },
+      tetherSuffix: `\n\nPi supplies and executes every tool. Call Pi tools through the \`pi\` MCP server only; do not use native task, resource, command or browser features.\nTether session marker: ${marker}. When asked to confirm which instructions are loaded, reply with exactly that marker and nothing else.\n`,
+      // The recipe opts out of default components; these disclosures cover what
+      // the client can add beyond the recipe/ACP fields we capture here.
+      clientGuidanceSource: [RESULT_FRAMING_FACT, TOOL_CATALOG_FACT].join(" "),
+    });
   });
 
   it("moves refused lines verbatim to the first real prompt, with or without a marker", async () => {

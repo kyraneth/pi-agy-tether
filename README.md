@@ -1,10 +1,18 @@
 # pi-agy-tether
 
-Use your Google Antigravity subscription in [Pi](https://pi.dev) through Google’s official [Antigravity CLI](https://antigravity.google/docs/cli). You keep your Pi conversation and tools without setting up an API key. [Check Google’s terms](#privacy-and-terms) before you decide.
+Use your Google Antigravity subscription in [Pi](https://pi.dev) through the official agy ACP server; Pi runs your tools and keeps your history, with two parts of Pi's system prompt moved unchanged into the first user message, plus the client's own guidance and tether instructions.
 
 ## How it works
 
-The tether starts `agy acp` in an empty temporary workspace so it won’t scan your project. When Antigravity requests a Pi tool, Pi runs it in **your working directory** and returns the result to the same conversation.
+- **Client:** Uses the official agy ACP server.
+- **Access:** Uses your Google Antigravity subscription.
+- **System prompt:** Moves two parts of Pi's system prompt unchanged into the first user message.
+- **Client guidance:** The client adds its own instructions or context.
+- **Tether note:** The tether adds its own instructions to the system prompt.
+- **Tools:** Pi runs your tools.
+- **History:** Pi keeps your conversation history.
+
+The tether starts `agy acp` in a temporary workspace outside your project, with a staged agent recipe. Pi runs requested tools in **your working directory** and returns the result to the same conversation. [Check Google’s terms](#privacy-and-terms) before you decide.
 
 ```mermaid
 flowchart LR
@@ -15,7 +23,7 @@ flowchart LR
   Tether -->|run in Pi| Pi
 ```
 
-The tether blocks Antigravity’s built-in task and resource tools. To avoid a `429` error, it moves two parts of Pi’s system instructions into the first user message unchanged: the “running inside Pi” line and the text inside `<docs>`. Strict mode refuses that change.
+The tether blocks Antigravity’s built-in task and resource tools. The moved passages are the “running inside Pi” line and the text inside `<docs>` when present; the delimiters are omitted. Moving them avoids a vendor `429` error. The recipe also adds a tool-routing note and an instruction used to check that `agy` loaded the recipe. The recipe asks `agy` to exclude its default components, but the client can still add timestamps to tool results and rewrite tool declarations or add its own. Strict mode refuses the change to the prompt role.
 
 Follow-ups reuse the session. After a restart, the tether sends Pi’s saved history to a new session as labeled text and images. [The prompt cache may not carry over](https://github.com/kyraneth/pi-agy-tether/blob/main/docs/restart-cache.md).
 
@@ -100,7 +108,7 @@ This independent project isn’t affiliated with Google. [Google’s terms](http
 
 ## Versions
 
-**0.1.11** delivers long tool results whole as pages, offers only the models `agy` actually offers, and refuses image requests whose prompt `agy` changed. [Changelog](https://github.com/kyraneth/pi-agy-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-agy-tether/releases)
+**0.1.12** updates the description to match how the connector handles Pi’s prompt, tools and history. [Changelog](https://github.com/kyraneth/pi-agy-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-agy-tether/releases)
 
 Part of the Pi tether family:
 

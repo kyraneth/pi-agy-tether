@@ -1,7 +1,18 @@
 {
   "name": "pi-agy-tether",
-  "version": "0.1.11",
-  "description": "Use your Google Antigravity subscription in Pi through the official agy ACP server while Pi keeps your prompt, tools, and history.",
+  "version": "0.1.12",
+  "description": "Use your Google Antigravity subscription in Pi through the official agy ACP server; Pi runs your tools and keeps your history, with two parts of Pi's system prompt moved unchanged into the first user message, plus the client's own guidance and tether instructions.",
+  "piTether": {
+    "prompt": "moved-unchanged",
+    "tools": "pi",
+    "history": "pi",
+    "client": "official agy ACP server",
+    "subscription": "Google Antigravity",
+    "additions": [
+      "client-guidance",
+      "tether-note"
+    ]
+  },
   "main": "index.ts",
   "keywords": [
     "pi-package",
@@ -35,7 +46,7 @@
   "dependencies": {
     "cross-spawn": "^7.0.6",
     "jpeg-js": "0.4.4",
-    "pi-tether-core": "0.1.3"
+    "pi-tether-core": "0.1.4"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.5.0",

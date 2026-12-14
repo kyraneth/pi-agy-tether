@@ -1,0 +1,21 @@
+{
+  "npmDescription": "Use your Google Antigravity subscription in Pi through the official agy ACP server; Pi runs your tools and keeps your history, with two parts of Pi's system prompt moved unchanged into the first user message, plus the client's own guidance and tether instructions.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "agy",
+    "antigravity",
+    "acp",
+    "provider"
+  ],
+  "githubDescription": "Use your Google Antigravity subscription in Pi through the official agy ACP server; Pi runs your tools and keeps your history, with two parts of Pi's system prompt moved unchanged into the first user message, plus the client's own guidance and tether instructions.",
+  "githubTopics": [
+    "pi",
+    "pi-package",
+    "antigravity",
+    "acp",
+    "llm-provider",
+    "typescript"
+  ],
+  "homepage": "https://github.com/kyraneth/pi-agy-tether#readme"
+}

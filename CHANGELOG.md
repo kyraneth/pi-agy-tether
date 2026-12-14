@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.12
+
+- Keep the npm description, README tagline and release card in sync with how the connector handles Pi’s prompt, tools and history. Update the shared core dependency to 0.1.4.
+
 ## 0.1.11
 
 - Remove the built-in fallback model list. When neither the saved list nor agy answers, the tether offers no models instead of offering models agy never offered. An interactive Pi then tells you to run `/agy-login`; a headless `pi -p --model pi-agy-tether/…` reports Pi's "Model … not found". A mixed answer registers exactly the families and thinking levels agy offered, Gemini and others alike.
