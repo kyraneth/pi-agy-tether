@@ -66,6 +66,11 @@ function note(tool: string, handle: string, page: number, pages: number, start: 
     : `\n\n[${tool} result page ${page} of ${pages} (${range}). End of result.]`;
 }
 
+/** Bytes of the widest page note a result of `total` bytes can carry (handles are 12 hex digits). */
+export function widestNoteBytes(tool: string, total: number): number {
+  return Buffer.byteLength(note(tool, "0".repeat(12), total, total + 1, total, total, total), "utf8");
+}
+
 /** Split at code-point boundaries, preferring a line end in the window's second half. */
 function split(text: string, budget: number): { piece: string; start: number; end: number }[] {
   const bytes = Buffer.from(text, "utf8");
@@ -99,17 +104,21 @@ export class ResultPages {
   private readonly results = new Map<string, { tool: string; toolCallId: string; bytes: number; pages: string[]; isError: boolean }>();
 
   /** The result to hand agy: unchanged when it fits or cannot be paged. */
-  page(tool: string, toolCallId: string, result: HandoffResult): PagedResult | undefined {
+  page(tool: string, toolCallId: string, result: HandoffResult, keepOnFirstPage = 0): PagedResult | undefined {
     if (result.content.some(block => block.type !== "text")) return undefined;
     // Several text blocks are read as one text, in order, joined by a line end.
     const text = result.content.map(block => (block as { text: string }).text).join("\n");
     const total = Buffer.byteLength(text, "utf8");
     if (total <= PAGE_BYTES) return undefined;
     const handle = randomBytes(6).toString("hex");
-    // Reserve room for the widest note this result can carry.
-    const reserve = Buffer.byteLength(note(tool, handle, total, total + 1, total, total, total), "utf8");
+    // Reserve room for the widest note this result can carry. The notes name
+    // the tool; when that name would crowd out what must stay on page 1 (a
+    // delivery notice), they say "tool" instead.
+    const label = PAGE_BYTES - widestNoteBytes(tool, total) >= keepOnFirstPage ? tool : "tool";
+    const reserve = widestNoteBytes(label, total);
+    if (PAGE_BYTES - reserve < keepOnFirstPage) return undefined;
     const pieces = split(text, PAGE_BYTES - reserve);
-    const pages = pieces.map(({ piece, start, end }, i) => piece + note(tool, handle, i + 1, pieces.length, start, end, total));
+    const pages = pieces.map(({ piece, start, end }, i) => piece + note(label, handle, i + 1, pieces.length, start, end, total));
     this.results.set(handle, { tool, toolCallId, bytes: total, pages, isError: result.isError === true });
     const first: HandoffResult = { content: [{ type: "text", text: pages[0]! }] };
     if (result.isError) first.isError = true;

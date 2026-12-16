@@ -16,7 +16,7 @@ import { streamViaAcp } from "../src/provider.js";
 import { startHandoffBroker, stopHandoffBroker } from "../src/handoff-broker.js";
 import { spawnAgy } from "../src/process-manager.js";
 import { connect } from "node:net";
-import { PAGE_BYTES, PAGE_TOOL } from "../src/result-pages.js";
+import { PAGE_BYTES, PAGE_TOOL, widestNoteBytes } from "../src/result-pages.js";
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {DatabaseSync} from 'node:sqlite';
@@ -27,7 +27,7 @@ import { watchAgyMemory } from "../src/agy-memory.js";
 import type { PromptBlock } from "../src/pi-context.js";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
 import { assertTetherPrompt } from "pi-tether-core/description";
-import { RESULT_FRAMING_FACT, TOOL_CATALOG_FACT } from "../src/degradations.js";
+import { guardResultImages, RESULT_FRAMING_FACT, TOOL_CATALOG_FACT } from "../src/degradations.js";
 import capacity from "./fixtures/agy-capacity-notices.json";
 import quota from "./fixtures/agy-quota-notice.json";
 
@@ -1068,12 +1068,64 @@ describe("versioned agent proof over ACP", () => {
       for (let i = 0; i < 3; i++) await deliver(plain);
       expect(generic()).toEqual([]);
       const log = readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8");
-      for (const cause of ["error result", "image result", "non-single-text result", "unmeasured agy version"]) {
+      expect(log).not.toContain("(image result)");
+      const unverified = notify.mock.calls.flat().filter(message => message.startsWith("agy 1.5.12 is unmeasured for images"));
+      expect(unverified).toHaveLength(3);
+      expect(recordResultNotice.mock.calls.filter(([loss]) => loss.image?.delivery === "unverified")).toHaveLength(3);
+      for (const cause of ["error result", "non-single-text result", "unmeasured agy version"]) {
         const message = `agy cannot verify intact delivery of read (${cause}); Pi kept the full result.`;
         expect(log).toContain(message);
         expect(recordResultNotice.mock.calls.filter(([loss]) => loss.message === message)).toHaveLength(3);
       }
       expect(notify.mock.calls.flat().filter(message => message.startsWith("agy clipped"))).toHaveLength(3);
+    } finally {
+      send.mockRestore();
+    }
+  });
+
+  it("tells the model and Pi when agy 1.5.30 would withhold an image result", async () => {
+    blockRealPrompt = true;
+    version = "1.5.30";
+    const notify = vi.fn();
+    const recordResultNotice = vi.fn();
+    let respond: ReturnType<typeof vi.fn>;
+    const original = CliProcess.prototype.sendPrompt;
+    const send = vi.spyOn(CliProcess.prototype, "sendPrompt").mockImplementation(function (this: CliProcess, blocks) {
+      original.call(this, blocks);
+      this.onHandoffCall({ name: "read", piCallId: "read-call", arguments: {}, respond });
+    });
+    async function deliver(content: object[]) {
+      const cancel = new AbortController();
+      respond = vi.fn(() => cancel.abort());
+      const run = (messages: any[]) => streamViaAcp(model, { messages }, {
+        cwd, sessionId: "image-limit", notify, recordResultNotice, signal: cancel.signal,
+      }).result();
+      const user = { role: "user", content: "Read the render" };
+      const assistant = await run([user]);
+      expect(assistant.stopReason).toBe("toolUse");
+      await run([user, assistant, { role: "toolResult", toolName: "read", toolCallId: "read-call", content, isError: false }]);
+      expect(respond).toHaveBeenCalledOnce();
+      return respond.mock.calls[0]![0];
+    }
+    const png = (bytes: number) => ({ type: "image", data: Buffer.alloc(bytes, 7).toString("base64"), mimeType: "image/png" });
+    const label = { type: "text", text: "Read image file [image/png]" };
+    try {
+      const fits = [label, png(10_240)];
+      expect(await deliver(fits)).toEqual({ content: fits });
+      expect(notify).not.toHaveBeenCalled();
+      expect(recordResultNotice).not.toHaveBeenCalled();
+
+      const sent = await deliver([label, png(10_241)]);
+      expect(sent.content.some((block: any) => block.type === "image")).toBe(false);
+      expect(sent.content).toEqual([{ type: "text", text: expect.stringMatching(
+        /^\[Image not delivered: this tool result contained an image of 10,241 bytes, but agy shows the model only images of up to 10,240 bytes\. You have not seen it\. Do not describe it or claim any visual inspection of it/) }, label]);
+      const message = "agy 1.5.30 did not show the model read's 10,241-byte image (limit 10,240 bytes); the model was told it has not seen it. Pi kept the full result.";
+      expect(notify.mock.calls.flat()).toEqual([message]);
+      expect(recordResultNotice).toHaveBeenCalledExactlyOnceWith({
+        message, surface: "screen", tool: "read",
+        image: { bytes: 10_241, mimeType: "image/png", agyVersion: "1.5.30", delivery: "withheld", limitBytes: 10_240 },
+      });
+      expect(readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8")).not.toContain("10,241-byte image");
     } finally {
       send.mockRestore();
     }
@@ -1263,7 +1315,9 @@ describe("long Pi tool results through agy", () => {
     const body = "line é ✓ 🦉\n".repeat(2_500);
     const delivered: string[] = [];
     const events: any[] = [];
+    const shown: string[] = [];
     options.recordResultPage = (event: unknown) => events.push(event);
+    options.notify = (message: string) => shown.push(message);
     promptReply = (update, end) => {
       void (async () => {
         let result = await mcpCall("read", { path: "big.txt" });
@@ -1295,6 +1349,124 @@ describe("long Pi tool results through agy", () => {
     ]);
     expect(readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8"))
       .toContain(`agy receives read's ${Buffer.byteLength(body)}-byte result as ${delivered.length} pages`);
+    // Paged delivery is whole: no loss is reported for it.
+    expect(shown).toEqual([]);
+    delete options.notify;
+  });
+
+  /** One read handed to agy: the first response agy's MCP server receives, plus Pi's notices. */
+  async function firstResponse(content: object[], isError = false, tool = "read") {
+    version = "1.5.30";
+    options.cwd = cwd;
+    const prepareMcp = options.prepareMcp;
+    if (tool !== "read") options.prepareMcp = async () => ({
+      tools: [{ name: tool, description: "Read a file", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
+      handoffSocket: await startHandoffBroker(),
+    });
+    const notices: any[] = [];
+    const shown: string[] = [];
+    options.recordResultNotice = (notice: unknown) => notices.push(notice);
+    options.notify = (message: string) => shown.push(message);
+    let response: any;
+    promptReply = (update, end) => {
+      void (async () => {
+        response = await mcpCall(tool, { path: "render.png" });
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "DONE" } });
+        end();
+      })();
+    };
+    try {
+      const first = await streamViaAcp(model, { messages: [user] }, options).result();
+      expect(first.stopReason).toBe("toolUse");
+      const call = first.content.find((block: any) => block.type === "toolCall") as any;
+      const toolResult = { role: "toolResult", toolCallId: call.id, toolName: tool, content, isError, timestamp: 2 };
+      const before = JSON.stringify(toolResult);
+      await streamViaAcp(model, { messages: [user, first, toolResult] }, options).result();
+      expect(JSON.stringify(toolResult)).toBe(before);
+      const textBytes = Buffer.byteLength(response.content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n"));
+      return { response, textBytes, notices, shown };
+    } finally {
+      delete options.recordResultNotice;
+      delete options.notify;
+      options.prepareMcp = prepareMcp;
+    }
+  }
+  const png = (bytes: number) => ({ type: "image", data: Buffer.alloc(bytes, 3).toString("base64"), mimeType: "image/png" });
+
+  it("pages near-limit text with a withheld image so the warning arrives first, on page 1", async () => {
+    const { response, textBytes, notices, shown } = await firstResponse([{ type: "text", text: "t".repeat(10_000) }, png(10_241)]);
+    expect(response.content.map((b: any) => b.type)).toEqual(["text"]);
+    expect(textBytes).toBeLessThanOrEqual(PAGE_BYTES);
+    expect(response.content[0].text).toMatch(/^\[Image not delivered: this tool result contained an image of 10,241 bytes\b.* You have not seen it\./);
+    expect(response.content[0].text).toMatch(/\[read result page 1 of 2 /);
+    expect(notices.map(n => n.image?.delivery)).toEqual(["withheld"]);
+    expect(shown).toHaveLength(1);
+  });
+
+  it("keeps many withheld images to one bounded line in the first response", async () => {
+    const { response, textBytes, notices } = await firstResponse(Array.from({ length: 39 }, () => png(10_241)));
+    expect(response.content).toHaveLength(1);
+    expect(textBytes).toBeLessThan(400);
+    expect(response.content[0].text).toContain("39 images");
+    expect(notices).toHaveLength(39);
+  });
+
+  it("states the whole result as not delivered when a kept image stops paging", async () => {
+    const small = png(10_240);
+    const { response, textBytes, notices, shown } = await firstResponse(
+      [{ type: "text", text: "t".repeat(10_000) }, png(10_241), small, png(11_429)], true);
+    expect(response.isError).toBe(true);
+    expect(response.content).toHaveLength(1);
+    expect(textBytes).toBeLessThanOrEqual(PAGE_BYTES);
+    expect(response.content[0].text).toMatch(/^\[Result not delivered: this tool result \(10,000 bytes of text and 3 images\) .* You have not seen any of it;/);
+    expect(notices.filter(n => n.surface === "log").map(n => n.message)).toEqual([
+      "agy cannot verify intact delivery of read (error result); Pi kept the full result.",
+    ]);
+    expect(notices.filter(n => n.surface === "screen").map(n => n.image?.bytes ?? "result")).toEqual([10_241, 11_429, "result"]);
+    expect(shown.at(-1)).toMatch(/^agy could not be given read's result: .* the model was told it has not seen the result\./);
+  });
+
+  it("reports no text clip or offload for a result it refused to send", async () => {
+    const { response, notices, shown } = await firstResponse([{ type: "text", text: "x".repeat(10_241) }, png(10_241), png(10_240)]);
+    expect(response.content[0].text).toMatch(/^\[Result not delivered:/);
+    expect(shown.some(message => /file link|clipped/.test(message))).toBe(false);
+    expect(notices.some(n => /file link|clipped/.test(n.message))).toBe(false);
+    expect(shown.at(-1)).toMatch(/^agy could not be given read's result/);
+  });
+
+  it("refuses only above the page budget, counted in UTF-8 bytes", async () => {
+    const withheld = png(10_241), fitting = png(10_240);
+    const line = (guardResultImages("1.5.30", "read", { content: [withheld as any] }).result.content[0] as any).text;
+    const room = PAGE_BYTES - Buffer.byteLength(line) - 1;   // outgoing text is the line, a line end, then the body
+    const body = (bytes: number) => "é".repeat(Math.floor(bytes / 2)) + "a".repeat(bytes % 2);
+    const atLimit = await firstResponse([{ type: "text", text: body(room) }, withheld, fitting]);
+    expect(atLimit.textBytes).toBe(PAGE_BYTES);
+    expect(atLimit.response.content.map((b: any) => b.type)).toEqual(["text", "text", "image"]);
+    const over = await firstResponse([{ type: "text", text: body(room + 1) }, withheld, fitting]);
+    expect(over.response.content[0].text).toMatch(/^\[Result not delivered:/);
+  });
+
+  it("keeps the whole notice on page 1 when a tool's name would crowd it out", async () => {
+    // A name whose page note still fits, but leaves less room than the notice needs.
+    const content = [{ type: "text", text: "t".repeat(20_000) }, png(10_241)];
+    const guarded = guardResultImages("1.5.30", "read", { content: content as any }).result;
+    const keep = Buffer.byteLength((guarded.content[0] as any).text);
+    const total = Buffer.byteLength(guarded.content.map((b: any) => b.text).join("\n"));
+    const overhead = widestNoteBytes("", total);
+    const tool = "r".repeat(Math.floor((PAGE_BYTES - overhead - keep + 2) / 2));
+    const room = PAGE_BYTES - widestNoteBytes(tool, total);
+    expect(room >= 0 && room < keep, `room ${room} for a ${keep}-byte notice`).toBe(true);
+    const { response, textBytes } = await firstResponse(content, false, tool);
+    expect(textBytes).toBeLessThanOrEqual(PAGE_BYTES);
+    expect(response.content[0].text).toMatch(/^\[Image not delivered: [^\]]* You have not seen it\. Do not describe it or claim any visual inspection of it; say that you could not see it\.\]\n/);
+    expect(response.content[0].text).toContain("[tool result page 1 of");
+  });
+
+  it("delivers a fitting image unchanged beside a short label", async () => {
+    const content = [{ type: "text", text: "Read image file [image/png]" }, png(10_240)];
+    const { response, notices } = await firstResponse(content);
+    expect(response.content).toEqual(content);
+    expect(notices).toEqual([]);
   });
 });
 

@@ -313,9 +313,9 @@ export class CliProcess {
    * The result agy's blocked call receives: a long text result becomes page 1
    * of retained pages when this session offers the page tool.
    */
-  pageResult(tool: string, toolCallId: string, result: HandoffResult): PagedResult | undefined {
+  pageResult(tool: string, toolCallId: string, result: HandoffResult, keepOnFirstPage = 0): PagedResult | undefined {
     if (!this.pagesOffered) return undefined;
-    return this.resultPages.page(tool, toolCallId, result);
+    return this.resultPages.page(tool, toolCallId, result, keepOnFirstPage);
   }
 
   /**

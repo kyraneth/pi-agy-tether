@@ -34,9 +34,9 @@ import type { ToolDefinition } from "./mcp-config.js";
 import type { HandoffResult } from "./handoff-broker.js";
 import {
   EMPTY_CATALOG_FACT, GENERATION_CONTROLS_FACT, RESULT_FRAMING_FACT, TOOL_CATALOG_FACT,
-  logTransportFact, resultLossNotices, strictTransport, transportNotice, type ResultLossNotice,
+  guardResultImages, logTransportFact, outgoingTextBytes, resultLossNotices, strictTransport, undeliveredResult, transportNotice, type ResultLossNotice,
 } from "./degradations.js";
-import type { ResultPageEvent } from "./result-pages.js";
+import { PAGE_BYTES, type ResultPageEvent } from "./result-pages.js";
 import { TurnLimitError, type TurnPlan } from "./turn-budget.js";
 import { allowSearchArgs, nativeSearchEnabled, type NativeSearchSurface } from "./native-search.js";
 import type { RecordUsageObservation } from "./prompt-usage.js";
@@ -631,20 +631,40 @@ export function streamViaAcp(
         throw error;
       }
       logTransportFact(RESULT_FRAMING_FACT);
+      // Make any image the model cannot be shown explicit, page what agy would
+      // receive, diagnose text delivery, and check that the first response
+      // fits; otherwise say plainly that the result was not delivered, rather
+      // than letting agy offload the warning itself.
       results = results.map(({ id, tool, result }) => {
-        const paged = live.pageResult(tool, id, result);
-        if (!paged) return { id, tool, result };
-        logTransportFact(`agy receives ${tool}'s ${paged.event.bytes}-byte result as ${paged.event.pages} pages; Pi kept the full result.`, { repeat: true });
-        options?.recordResultPage?.(paged.event);
-        return { id, tool, result: paged.first };
-      });
-      for (const { tool, result } of results) {
-        for (const loss of resultLossNotices(live.agentVersion, tool, result)) {
+        const guarded = guardResultImages(live.agentVersion, tool, result);
+        let outgoing = guarded.result;
+        // The delivery notice is the first block and must stay whole on page 1.
+        const notice0 = guarded.notices.length ? Buffer.byteLength((outgoing.content[0] as { text: string }).text, "utf8") : 0;
+        const paged = live.pageResult(tool, id, outgoing, notice0);
+        // Text diagnostics: on the page agy receives, else on Pi's own result.
+        let losses = [...resultLossNotices(live.agentVersion, tool, paged ? paged.first : result)];
+        const refusal: ResultLossNotice[] = [];
+        if (paged) {
+          logTransportFact(`agy receives ${tool}'s ${paged.event.bytes}-byte result as ${paged.event.pages} pages; Pi kept the full result.`, { repeat: true });
+          options?.recordResultPage?.(paged.event);
+          outgoing = paged.first;
+        } else if (guarded.notices.length && outgoingTextBytes(outgoing) > PAGE_BYTES) {
+          outgoing = undeliveredResult(result);
+          // Nothing of Pi's result was sent, so no text clip or offload happened;
+          // keep only the logged causes (error result, unmeasured version).
+          losses = losses.filter(loss => loss.surface === "log");
+          refusal.push({
+            surface: "screen", tool,
+            message: `agy could not be given ${tool}'s result: with its image notice it is too large for one tool result and could not be paged; the model was told it has not seen the result. Pi kept the full result.`,
+          });
+        }
+        for (const loss of [...losses, ...guarded.notices, ...refusal]) {
           options?.recordResultNotice?.(loss);
           if (loss.surface === "screen") notice(loss.message);
           else logTransportFact(loss.message);
         }
-      }
+        return { id, tool, result: outgoing };
+      });
       const deliveries = results.map(({ id, result }) => live.deliverHandoffResult(id, result));
       if (!deliveries.every(Boolean)) {
         failPiRequest("agy tether could not match a Pi tool result to its blocked call");

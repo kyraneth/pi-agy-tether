@@ -25,7 +25,7 @@ import { rewriteOverflowMessage } from "./src/overflow.js";
 import { piContext } from "./src/pi-context.js";
 import type { ToolDefinition } from "./src/mcp-config.js";
 import { PROVIDER_ID } from "./src/event-bridge.js";
-import { errorCode, logTransportFact, RESULT_NOTICE_ENTRY, strictTransport, transportDoctor, type ResultLossNotice } from "./src/degradations.js";
+import { errorCode, journalResultNotice, logTransportFact, strictTransport, transportDoctor, type ResultLossNotice } from "./src/degradations.js";
 import { RESULT_PAGE_ENTRY, type ResultPageEvent } from "./src/result-pages.js";
 import {
   NATIVE_SEARCH_ENTRY, NATIVE_SEARCH_NOTICE, NATIVE_SEARCH_NOTICE_ENTRY, nativeSearchEnabled, nativeSearchLabel,
@@ -107,7 +107,7 @@ export default async function (pi: ExtensionAPI) {
       };
       search = surface;
     }
-    recordResultNotice = (notice) => pi.appendEntry(RESULT_NOTICE_ENTRY, { ...notice, sessionId });
+    recordResultNotice = (notice) => journalResultNotice((type, data) => pi.appendEntry(type, data), sessionId, notice);
     recordResultPage = (event) => {
       try {
         pi.appendEntry(RESULT_PAGE_ENTRY, { ...event, sessionId });
