@@ -143,6 +143,17 @@ describe("limits", () => {
       expect(lookup(id)).toMatchObject({ limitsReported: true, supportsImages: true });
   });
 
+  it("registers Gemini Helium with its limits, image input and agy's four effort levels", () => {
+    const [helium] = familiesFromOffered(["high", "xhigh", "medium", "low"].map(level =>
+      ({ id: `gemini-helium-${level}`, name: `Gemini Helium (${level})` })), new Map([["gemini-helium", "Gemini Helium"]]));
+    expect(helium).toMatchObject({
+      id: "gemini-helium", name: "Gemini Helium", limitsReported: true,
+      contextWindow: 1_048_576, maxTokens: 65_536, supportsImages: true,
+      effortLevels: ["low", "medium", "high", "xhigh"],
+    });
+    expect(agyModels({ images: true }, [helium])[0]).toMatchObject({ name: "Gemini Helium", input: ["text", "image"] });
+  });
+
   it("still registers a family whose limits agy does not report, with the note", () => {
     const [nova] = familiesFromOffered([{ id: "gemini-5-nova-low", name: "Gemini 5 Nova (Low)" }]);
     expect(nova).toMatchObject({

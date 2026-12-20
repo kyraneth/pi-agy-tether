@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  guardResultImages, journalResultNotice, outgoingTextBytes, RESULT_NOTICE_ENTRY, resultLossNotices, undeliveredResult,
+  guardResultImages,
+  imageLimitFor, journalResultNotice, outgoingTextBytes, RESULT_NOTICE_ENTRY, resultLossNotices, undeliveredResult,
 } from "../src/degradations.js";
 import { PAGE_BYTES, ResultPages } from "../src/result-pages.js";
 
@@ -33,7 +34,7 @@ describe("images in tool results", () => {
     expect(notices).toEqual([{
       surface: "screen", tool: "read",
       message: "agy 1.5.30 did not show the model read's 330,096-byte image (limit 10,240 bytes); the model was told it has not seen it. Pi kept the full result.",
-      image: { bytes: 330_096, mimeType: "image/jpeg", agyVersion: "1.5.30", delivery: "withheld", limitBytes: 10_240 },
+      image: { bytes: 330_096, mimeType: "image/jpeg", agyVersion: "1.5.30", delivery: "withheld", limitBytes: 10_240, limitMeasuredOn: "1.5.30", limitVerified: true },
     }]);
   });
 
@@ -54,12 +55,20 @@ describe("images in tool results", () => {
     expect(notices).toHaveLength(39);
   });
 
-  it("keeps the images but says delivery is unverified on an unmeasured agy build", () => {
+  it.each(["1.5.12", "1.6.0", "1.6.1", "2.0.0", "unknown"])("on %s removes over-cap images under the newest measured cap, and says whether that cap was measured on it", version => {
     const a = image(100), b = image(10_241);
-    const { result, notices } = guardResultImages("1.5.31", "read", { content: [a, label, b] });
-    expect(result.content.slice(1)).toEqual([a, label, b]);
-    expect(text(result.content[0])).toMatch(/^\[Image delivery unverified: this agy build has not been measured .* 2 images \(100, 10,241 bytes\) in this tool result\. .* if you cannot see an image, say so\.\]$/);
-    expect(notices.map(notice => notice.image?.delivery)).toEqual(["unverified", "unverified"]);
+    const { result, notices } = guardResultImages(version, "read", { content: [a, label, b] });
+    expect(result.content.slice(1)).toEqual([a, label]);
+    expect(text(result.content[0])).toMatch(/^\[Image not delivered: this tool result contained an image of 10,241 bytes, but agy shows the model only images of up to 10,240 bytes\. You have not seen it\./);
+    const measured = version === "1.6.0";
+    expect(notices.map(n => n.image)).toEqual([{ bytes: 10_241, mimeType: "image/jpeg", agyVersion: version, delivery: "withheld",
+      limitBytes: 10_240, limitMeasuredOn: "1.6.0", limitVerified: measured }]);
+    expect(notices[0]!.message).toBe(`agy ${version} did not show the model read's 10,241-byte image (limit 10,240 bytes${measured ? "" : `, last measured on agy 1.6.0; unverified for ${version}`}); the model was told it has not seen it. Pi kept the full result.`);
+  });
+
+  it("inherits the newest measured cap by version order, not table order", () => {
+    expect(imageLimitFor("9.9.9", new Map([["1.10.0", 7], ["1.9.0", 5]]))).toEqual({ bytes: 7, measuredOn: "1.10.0", verified: false });
+    expect(imageLimitFor("1.9.0", new Map([["1.10.0", 7], ["1.9.0", 5]]))).toEqual({ bytes: 5, measuredOn: "1.9.0", verified: true });
   });
 
   it("states a whole result as not delivered within the page budget", () => {
@@ -106,7 +115,7 @@ describe("result notices in Pi's journal", () => {
   beforeEach(() => { home = mkdtempSync(join(tmpdir(), "agy-notice-")); vi.stubEnv("PI_AGY_TETHER_HOME", home); });
   afterEach(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
   const notice = { surface: "screen" as const, tool: "read", message: "m",
-    image: { bytes: 10_241, mimeType: "image/png", agyVersion: "1.5.30", delivery: "withheld" as const, limitBytes: 10_240 } };
+    image: { bytes: 10_241, mimeType: "image/png", agyVersion: "1.5.30", delivery: "withheld" as const, limitBytes: 10_240, limitMeasuredOn: "1.5.30", limitVerified: true } };
 
   it("appends the notice with its session and no image data", () => {
     const append = vi.fn();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.14
+
+- Register Gemini Helium (`gemini-helium`, offered from agy 1.6.0) with its limits: 1,048,576-token context, 65,536-token output, image input. It was listed with fallback limits and as text-only, so a prompt with an image was refused before it reached agy.
+- Keep removing images agy cannot show after agy updates itself. agy 1.6.0 shows the model tool-result images up to 10,240 bytes, the same as 1.5.30 (measured: 10,240 bytes seen, 10,241 bytes offloaded and not seen). 0.1.13 knew that cap for 1.5.30 only, so on any other version it kept over-cap images and told the model their delivery was unverified. Now 1.6.0 is recorded as measured, and a version not yet measured inherits the most recently measured cap: an image over it is removed with the same not-delivered line. The Pi notice says the cap was last measured on that version and is unverified for the running one, and the journal entry records `limitMeasuredOn` and `limitVerified`.
+- Long text beside an image that fits is stated as not delivered on every agy version. A result with an image cannot be paged; this check used to run only when an image notice had been added, so a fitting image let over-budget text through.
+
 ## 0.1.13
 
 - Never let the model believe it saw an image it was not shown. agy 1.5.30 attaches an image in a tool result for the model only up to 10,240 bytes; from 10,241 bytes the model gets only a file link it cannot open (measured with pixel-only images on Gemini 4 Neon: up to 10,240 bytes read correctly, 10,241 and more not visible). Pi's `read` of a render or screenshot is far larger, so the model saw none of them, and still reported visual checks. The tether now removes such an image and starts the result with one line telling the model it has not seen it and must not claim visual inspection; the rest is paged as usual, so the line always arrives on page 1, however many images were removed. A result that still cannot reach the model whole (long text beside an image that fits) is replaced by a short statement that it was not delivered. Pi shows a notice instead of only logging, and records a `pi-agy-tether:result-notice` entry with the tool, bytes and type. On agy versions not yet measured, images are kept and the model is told delivery is unverified. Images within the limit, and images attached to the prompt, still reach the model.

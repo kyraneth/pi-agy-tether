@@ -41,7 +41,7 @@ export function transportDoctor(): string {
     `Strict mode: ${strictTransport() ? "on" : "off"}.`,
     "When present, agy moves Pi's ‘running inside Pi’ line and <docs> text to the first user prompt to work around the gateway.",
     TOOL_CATALOG_FACT, EMPTY_CATALOG_FACT, GENERATION_CONTROLS_FACT, RESULT_FRAMING_FACT,
-    `agy does not deliver long tool results whole, so text results over ${PAGE_BYTES.toLocaleString("en-US")} bytes reach it as pages the model reads with ${PAGE_TOOL}. Pi keeps full results. agy 1.5.30 shows the model images in tool results only up to 10,240 bytes; a larger image is removed and the result starts with a line telling the model it has not seen it (other agy versions: images kept, delivery unverified, and the model is told so). A result that still cannot reach the model whole is stated as not delivered.`,
+    `agy does not deliver long tool results whole, so text results over ${PAGE_BYTES.toLocaleString("en-US")} bytes reach it as pages the model reads with ${PAGE_TOOL}. Pi keeps full results. agy 1.5.30 and 1.6.0 show the model images in tool results only up to 10,240 bytes; a larger image is removed and the result starts with a line telling the model it has not seen it. An unmeasured agy version gets the most recently measured cap, and the notice says so. A result that still cannot reach the model whole is stated as not delivered.`,
     `Route diagnostics (when writable): ${transportLogPath()}`,
   ].join("\n");
 }
@@ -94,16 +94,43 @@ const formatBytes = new Intl.NumberFormat("en-US").format;
 // model: on 1.5.30 an image of up to 10,240 decoded bytes is attached for the
 // model, and from 10,241 bytes agy saves it to a private file and the model
 // gets only a "[Resource offloaded to file://…]" line it cannot open. The
-// result's text does not count toward the limit. Other builds are unmeasured.
-const measuredImageLimitBytes: ReadonlyMap<string, number> = new Map([["1.5.30", 10_240]]);
+// result's text does not count toward the limit. 1.6.0 measured the same
+// (10,240 B seen, 10,241 B offloaded and not seen).
+const measuredImageLimitBytes: ReadonlyMap<string, number> = new Map([["1.5.30", 10_240], ["1.6.0", 10_240]]);
+
+// Measurement keys are complete numeric release versions ("1.6.0"); the
+// ordering below is defined only for those. A running version is never
+// sorted, only looked up.
+const versionParts = (version: string) => version.split(".").map(part => Number.parseInt(part, 10) || 0);
+function compareVersions(a: string, b: string): number {
+  const x = versionParts(a), y = versionParts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0);
+  return 0;
+}
+
+/**
+ * The image cap for this agy build: its own measurement, or else (agy updates
+ * itself) the most recently measured build's cap, marked unverified for this
+ * build. Images over the cap are removed either way, never passed on in hope.
+ */
+export function imageLimitFor(version: string, measured: ReadonlyMap<string, number> = measuredImageLimitBytes): { bytes: number; measuredOn: string; verified: boolean } {
+  const own = measured.get(version);
+  if (own !== undefined) return { bytes: own, measuredOn: version, verified: true };
+  const latest = [...measured.keys()].sort(compareVersions).at(-1)!;
+  return { bytes: measured.get(latest)!, measuredOn: latest, verified: false };
+}
 
 export type ImageNotDelivered = {
   bytes: number;
   mimeType: string;
   agyVersion: string;
-  /** `withheld`: measured over agy's limit; `unverified`: this agy build is unmeasured. */
-  delivery: "withheld" | "unverified";
-  limitBytes: number | null;
+  /** Over the cap: removed, never sent. */
+  delivery: "withheld";
+  limitBytes: number;
+  /** The agy build the cap was measured on; equals `agyVersion` when `limitVerified`. */
+  limitMeasuredOn: string;
+  /** False when this build is unmeasured and inherited the most recently measured cap. */
+  limitVerified: boolean;
 };
 export type ResultLossNotice = {
   message: string;
@@ -130,11 +157,11 @@ function imageList(images: ImageNotDelivered[]): string {
 /**
  * Make an image the model cannot be shown explicit to the model and to Pi.
  *
- * An image over agy's measured limit is removed; on an unmeasured agy build
- * the image is kept and its delivery is called unverified. Either way one
- * bounded line goes first in the result, so it survives paging on page 1,
- * and each such image yields a screen notice with its own facts. Images
- * within the measured limit are delivered and pass unchanged.
+ * An image over agy's cap is removed; an unmeasured agy build inherits the
+ * most recently measured cap. One bounded line goes first in the result, so
+ * it survives paging on page 1, and each such image yields a screen notice
+ * with its own facts, including which build the cap was measured on. Images
+ * within the cap pass unchanged.
  */
 export function guardResultImages<R extends { content: ResultBlock[]; isError?: boolean }>(
   version: string,
@@ -142,31 +169,26 @@ export function guardResultImages<R extends { content: ResultBlock[]; isError?: 
   result: R,
 ): { result: R; notices: ResultLossNotice[] } {
   if (!result.content.some(block => block.type === "image")) return { result, notices: [] };
-  const limit = measuredImageLimitBytes.get(version);
+  const cap = imageLimitFor(version);
+  const limit = cap.bytes;
   const affected: ImageNotDelivered[] = [];
   const content: ResultBlock[] = [];
   for (const block of result.content) {
     if (block.type !== "image") { content.push(block); continue; }
     const bytes = Buffer.from(block.data, "base64").length;
-    if (limit !== undefined && bytes <= limit) { content.push(block); continue; }
+    if (bytes <= limit) { content.push(block); continue; }
     affected.push({
       bytes, mimeType: block.mimeType, agyVersion: version,
-      delivery: limit === undefined ? "unverified" : "withheld", limitBytes: limit ?? null,
+      delivery: "withheld", limitBytes: limit, limitMeasuredOn: cap.measuredOn, limitVerified: cap.verified,
     });
-    if (limit === undefined) content.push(block);
   }
   if (!affected.length) return { result, notices: [] };
   const them = affected.length === 1 ? "it" : "them";
-  const line = limit === undefined
-    ? `[Image delivery unverified: this agy build has not been measured for images in tool results, so the tether cannot confirm that you can see ${imageList(affected)} in this tool result. ` +
-      "Do not claim visual inspection of anything you cannot actually see; if you cannot see an image, say so.]"
-    : `[Image not delivered: this tool result contained ${imageList(affected)}, but agy shows the model only images of up to ${formatBytes(limit)} bytes. ` +
+  const line = `[Image not delivered: this tool result contained ${imageList(affected)}, but agy shows the model only images of up to ${formatBytes(limit)} bytes. ` +
       `You have not seen ${them}. Do not describe ${them} or claim any visual inspection of ${them}; say that you could not see ${them}.]`;
   const notices = affected.map((image): ResultLossNotice => ({
     surface: "screen", tool, image,
-    message: image.delivery === "unverified"
-      ? `agy ${version} is unmeasured for images in tool results; the model was told it may not see ${tool}'s ${formatBytes(image.bytes)}-byte image. Pi kept the full result.`
-      : `agy ${version} did not show the model ${tool}'s ${formatBytes(image.bytes)}-byte image (limit ${formatBytes(limit!)} bytes); the model was told it has not seen it. Pi kept the full result.`,
+    message: `agy ${version} did not show the model ${tool}'s ${formatBytes(image.bytes)}-byte image (limit ${formatBytes(limit)} bytes${cap.verified ? "" : `, last measured on agy ${cap.measuredOn}; unverified for ${version}`}); the model was told it has not seen it. Pi kept the full result.`,
   }));
   return { result: { ...result, content: [{ type: "text", text: line }, ...content] }, notices };
 }

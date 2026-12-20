@@ -648,14 +648,17 @@ export function streamViaAcp(
           logTransportFact(`agy receives ${tool}'s ${paged.event.bytes}-byte result as ${paged.event.pages} pages; Pi kept the full result.`, { repeat: true });
           options?.recordResultPage?.(paged.event);
           outgoing = paged.first;
-        } else if (guarded.notices.length && outgoingTextBytes(outgoing) > PAGE_BYTES) {
+        } else if ((guarded.notices.length || outgoing.content.some(block => block.type === "image")) &&
+          outgoingTextBytes(outgoing) > PAGE_BYTES) {
+          // A result holding an image cannot be paged, so too much text beside
+          // it, or beside an image notice, is stated as not delivered.
           outgoing = undeliveredResult(result);
           // Nothing of Pi's result was sent, so no text clip or offload happened;
           // keep only the logged causes (error result, unmeasured version).
           losses = losses.filter(loss => loss.surface === "log");
           refusal.push({
             surface: "screen", tool,
-            message: `agy could not be given ${tool}'s result: with its image notice it is too large for one tool result and could not be paged; the model was told it has not seen the result. Pi kept the full result.`,
+            message: `agy could not be given ${tool}'s result: ${guarded.notices.length ? "with its image notice it" : "it holds an image, so it could not be paged, and it"} is too large for one tool result${guarded.notices.length ? " and could not be paged" : ""}; the model was told it has not seen the result. Pi kept the full result.`,
           });
         }
         for (const loss of [...losses, ...guarded.notices, ...refusal]) {

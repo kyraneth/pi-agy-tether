@@ -36,7 +36,7 @@ it("journals a provider's result notice in the Pi session through pi.appendEntry
   for (const start of starts) await start({}, ctx);
   provider.streamSimple({ id: "gemini-4-neon", provider: "pi-agy-tether" }, { messages: [] }, {});
   const notice: ResultLossNotice = { surface: "screen", tool: "read", message: "m",
-    image: { bytes: 10_241, mimeType: "image/png", agyVersion: "1.5.30", delivery: "withheld", limitBytes: 10_240 } };
+    image: { bytes: 10_241, mimeType: "image/png", agyVersion: "1.5.30", delivery: "withheld", limitBytes: 10_240, limitMeasuredOn: "1.5.30", limitVerified: true } };
   captured.options.recordResultNotice(notice);
   expect(appendEntry).toHaveBeenCalledWith(RESULT_NOTICE_ENTRY, { ...notice, sessionId: "pi-session-1" });
 });

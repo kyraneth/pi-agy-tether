@@ -42,6 +42,10 @@ interface ReportedLimits {
  *
  * Google's model page says Neon's context is 512K; agy reports 1,048,576 and
  * agy is what runs the turn, so agy's number is the one registered.
+ *
+ * Gemini Helium (offered from agy 1.6.0): agy reports a 1,048,576 context in
+ * ACP usage_update and reads images given to it; Google's model specification
+ * lists image input and a 65,536-token output per request.
  */
 const GEMINI_LONG_OUTPUT = { contextWindow: 1_048_576, maxTokens: 262_144, supportsImages: true };
 const GEMINI_SHORT_OUTPUT = { contextWindow: 1_048_576, maxTokens: 65_536, supportsImages: true };
@@ -52,6 +56,7 @@ const AGY_LIMITS = new Map<string, ReportedLimits>([
   ["gemini-4-carbon", GEMINI_LONG_OUTPUT],
   ["gemini-4-argon", GEMINI_SHORT_OUTPUT],
   ["gemini-4-hydrogen", GEMINI_LONG_OUTPUT],
+  ["gemini-helium", GEMINI_SHORT_OUTPUT],
   ["gemini-3.8-flash", GEMINI_SHORT_OUTPUT],
   ["gemini-pro-orchestrator-neon", GEMINI_LONG_OUTPUT],
   ["gemini-pro-orchestrator", GEMINI_LONG_OUTPUT],

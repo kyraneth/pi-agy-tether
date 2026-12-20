@@ -1069,9 +1069,8 @@ describe("versioned agent proof over ACP", () => {
       expect(generic()).toEqual([]);
       const log = readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8");
       expect(log).not.toContain("(image result)");
-      const unverified = notify.mock.calls.flat().filter(message => message.startsWith("agy 1.5.12 is unmeasured for images"));
-      expect(unverified).toHaveLength(3);
-      expect(recordResultNotice.mock.calls.filter(([loss]) => loss.image?.delivery === "unverified")).toHaveLength(3);
+      // An 8-byte image is within the cap 1.5.12 inherits from the newest measured build: delivered, no image notice.
+      expect(recordResultNotice.mock.calls.filter(([loss]) => loss.image)).toEqual([]);
       for (const cause of ["error result", "non-single-text result", "unmeasured agy version"]) {
         const message = `agy cannot verify intact delivery of read (${cause}); Pi kept the full result.`;
         expect(log).toContain(message);
@@ -1083,9 +1082,10 @@ describe("versioned agent proof over ACP", () => {
     }
   });
 
-  it("tells the model and Pi when agy 1.5.30 would withhold an image result", async () => {
+  it.each(["1.5.30", "1.6.1"])("tells the model and Pi when agy %s would withhold an image result", async build => {
     blockRealPrompt = true;
-    version = "1.5.30";
+    version = build;
+    const measured = build === "1.5.30";
     const notify = vi.fn();
     const recordResultNotice = vi.fn();
     let respond: ReturnType<typeof vi.fn>;
@@ -1112,19 +1112,21 @@ describe("versioned agent proof over ACP", () => {
     try {
       const fits = [label, png(10_240)];
       expect(await deliver(fits)).toEqual({ content: fits });
+      // Image facts only: an unmeasured build also logs its generic text-delivery fact.
+      const imageNotices = () => recordResultNotice.mock.calls.map(([loss]) => loss).filter(loss => loss.image);
       expect(notify).not.toHaveBeenCalled();
-      expect(recordResultNotice).not.toHaveBeenCalled();
+      expect(imageNotices()).toEqual([]);
 
       const sent = await deliver([label, png(10_241)]);
       expect(sent.content.some((block: any) => block.type === "image")).toBe(false);
       expect(sent.content).toEqual([{ type: "text", text: expect.stringMatching(
         /^\[Image not delivered: this tool result contained an image of 10,241 bytes, but agy shows the model only images of up to 10,240 bytes\. You have not seen it\. Do not describe it or claim any visual inspection of it/) }, label]);
-      const message = "agy 1.5.30 did not show the model read's 10,241-byte image (limit 10,240 bytes); the model was told it has not seen it. Pi kept the full result.";
+      const message = `agy ${build} did not show the model read's 10,241-byte image (limit 10,240 bytes${measured ? "" : ", last measured on agy 1.6.0; unverified for 1.6.1"}); the model was told it has not seen it. Pi kept the full result.`;
       expect(notify.mock.calls.flat()).toEqual([message]);
-      expect(recordResultNotice).toHaveBeenCalledExactlyOnceWith({
+      expect(imageNotices()).toEqual([{
         message, surface: "screen", tool: "read",
-        image: { bytes: 10_241, mimeType: "image/png", agyVersion: "1.5.30", delivery: "withheld", limitBytes: 10_240 },
-      });
+        image: { bytes: 10_241, mimeType: "image/png", agyVersion: build, delivery: "withheld", limitBytes: 10_240, limitMeasuredOn: measured ? "1.5.30" : "1.6.0", limitVerified: measured },
+      }]);
       expect(readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8")).not.toContain("10,241-byte image");
     } finally {
       send.mockRestore();
@@ -1355,8 +1357,8 @@ describe("long Pi tool results through agy", () => {
   });
 
   /** One read handed to agy: the first response agy's MCP server receives, plus Pi's notices. */
-  async function firstResponse(content: object[], isError = false, tool = "read") {
-    version = "1.5.30";
+  async function firstResponse(content: object[], isError = false, tool = "read", build = "1.5.30") {
+    version = build;
     options.cwd = cwd;
     const prepareMcp = options.prepareMcp;
     if (tool !== "read") options.prepareMcp = async () => ({
@@ -1444,6 +1446,20 @@ describe("long Pi tool results through agy", () => {
     expect(atLimit.response.content.map((b: any) => b.type)).toEqual(["text", "text", "image"]);
     const over = await firstResponse([{ type: "text", text: body(room + 1) }, withheld, fitting]);
     expect(over.response.content[0].text).toMatch(/^\[Result not delivered:/);
+  });
+
+  it.each(["1.5.30", "1.6.0", "1.6.1"])("on %s states long text beside a fitting image as not delivered, one byte over the page budget", async build => {
+    const fitting = png(10_240);
+    const body = (bytes: number) => "é".repeat(Math.floor(bytes / 2)) + "a".repeat(bytes % 2);
+    const atLimit = await firstResponse([{ type: "text", text: body(PAGE_BYTES) }, fitting], false, "read", build);
+    expect(atLimit.response.content.map((b: any) => b.type)).toEqual(["text", "image"]);
+    expect(atLimit.notices.filter(n => n.surface === "screen")).toEqual([]);
+    const over = await firstResponse([{ type: "text", text: body(PAGE_BYTES + 1) }, fitting], false, "read", build);
+    expect(over.response.content).toEqual([{ type: "text", text: expect.stringMatching(
+      /^\[Result not delivered: this tool result \(10,163 bytes of text and an image\) .* You have not seen any of it;/) }]);
+    const message = "agy could not be given read's result: it holds an image, so it could not be paged, and it is too large for one tool result; the model was told it has not seen the result. Pi kept the full result.";
+    expect(over.shown).toEqual([message]);
+    expect(over.notices.filter(n => n.surface === "screen")).toEqual([{ surface: "screen", tool: "read", message }]);
   });
 
   it("keeps the whole notice on page 1 when a tool's name would crowd it out", async () => {
