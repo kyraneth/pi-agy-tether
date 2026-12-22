@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Input, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { createInterface } from "node:readline";
 import { privateWorkspace } from "./data-dir.js";
-import { loginArgs, preparePrivateConfig, spawnAgyLogin, registerProcess, stopProcess } from "./process-manager.js";
+import { loginArgs, preparePrivateConfig, resolveCli, spawnAgyLogin, registerProcess, stopProcess } from "./process-manager.js";
 
 /**
  * The terminal equivalent of /agy-login: the official sign-in aimed at the
@@ -19,7 +19,12 @@ export function terminalLoginCommand(args?: readonly string[]): string {
   const quote = (arg: string) => /^[A-Za-z0-9_./:=@%+-]+$/.test(arg) ? arg
     : process.platform === "win32" ? `"${arg.replaceAll('"', '\\"')}"`
     : `'${arg.replaceAll("'", "'\\''")}'`;
-  return ["agy", ...args].map(quote).join(" ");
+  // The same agy the tether runs (a pinned copy when there is one), with its
+  // updater off as in every tether launch; if it cannot be resolved, the
+  // caller says why instead of suggesting another agy. POSIX shells only:
+  // Windows shells have no inline environment form.
+  const command = [resolveCli(), ...args].map(quote).join(" ");
+  return process.platform === "win32" ? command : `AGY_CLI_DISABLE_AUTO_UPDATE=true ${command}`;
 }
 
 function failureDetail(error: unknown): string {

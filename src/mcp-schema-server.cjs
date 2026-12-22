@@ -34,6 +34,8 @@ const seen = new Set();
 
 /** Forward one call to Pi and answer with its result. */
 function proxy(id, params) {
+  // agy's per-call clock starts as it sends the call; Pi answers before it runs out.
+  const receivedAt = Date.now();
   const idKey = JSON.stringify(id);
   if (seen.has(idKey)) {
     send({ jsonrpc: "2.0", id, error: { code: -32600, message: "Duplicate request id" } });
@@ -59,6 +61,7 @@ function proxy(id, params) {
         session: sessionId,
         secret,
         requestId: id,
+        receivedAt,
         name: params.name,
         arguments: params.arguments === undefined ? {} : params.arguments,
       })}\n`,

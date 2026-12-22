@@ -1,3 +1,4 @@
+import { ANSWER_BEFORE_MS } from "../src/long-calls.js";
 import { TEST_FAMILIES } from "./fixtures/families.js";
 import { EventEmitter, getEventListeners } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
@@ -65,6 +66,8 @@ let hiddenReply: ((kind: "marker" | "staged", normalText: string) => PromptReply
 let permissions: object[];
 let cancels: number;
 let killOnPrompt: boolean;
+let imageExit = false;
+let imageUsage: { inputTokens: number; outputTokens: number; totalTokens: number } | undefined;
 let imageFault: "missing" | "bad_jpeg" | "foreign_path" | "rewritten_prompt" | "auth_or_consent" | "quota" | "refusal" | "ambiguous" | undefined;
 let imageArgsSeen: any[];
 let searchQueries: boolean;
@@ -77,7 +80,7 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
   const proc = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null, killed: false,
-    kill() { proc.killed = true; proc.emit("exit", 0); return true; },
+    kill() { proc.killed = true; proc.emit("exit", 0); proc.stdout.end(); proc.emit("close", 0); return true; },
   });
   let model = hydrogen;
   const configOptions = () => [
@@ -98,7 +101,7 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
       prompts.push(params.prompt);
       const isMarker = params.prompt.some((b: PromptBlock) => b.type === "text" && b.text === markerPrompt[0].text);
       if (!isMarker && killOnPrompt) {
-        queueMicrotask(() => proc.emit("exit", null, "SIGKILL"));
+        queueMicrotask(() => { proc.emit("exit", null, "SIGKILL"); proc.stdout.end(); proc.emit("close", null, "SIGKILL"); });
         return;
       }
       if (!isMarker && searchQueries) {
@@ -124,6 +127,8 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
       if (!isMarker && outcome === "fallback-on-prompt") writeFileSync(input.logFile, fallbackLine);
       const imagePrompt = params.prompt.find((b: PromptBlock) => b.type === "text" && b.text.startsWith("Call generate_image with these arguments: "))?.text;
       if (imagePrompt) {
+        // agy exits on its own while the tether is still verifying the image file.
+        if (imageExit) setImmediate(() => proc.emit("exit", 0, null));
         const args = JSON.parse(imagePrompt.slice("Call generate_image with these arguments: ".length));
         imageArgsSeen.push({ args, references: args.ImagePaths?.map((path: string) => readFileSync(path)) });
         const update = (update: object) => frame({ method: "session/update", params: { sessionId: FAKE_SESSION, update } });
@@ -140,7 +145,7 @@ function fakeAgy(input: Parameters<typeof spawnAgy>[0]): ReturnType<typeof spawn
           if (imageFault !== "missing") writeFileSync(join(brain, `${args.ImageName}_123.jpg`), imageFault === "bad_jpeg" ? Buffer.from([0xff, 0xd8, 0xff, 0xd9]) : tinyJpeg);
           update({ sessionUpdate: "tool_call_update", toolCallId: "image-1", name: "generate_image", rawInput: args, status: "completed" });
         }
-        frame({ id, result: { stopReason: "end_turn" } });
+        frame({ id, result: { stopReason: "end_turn", ...(imageUsage ? { usage: imageUsage } : {}) } });
         return;
       }
       if (staged) {
@@ -413,7 +418,7 @@ describe("recorded agy capacity notices over ACP", () => {
     const respond = vi.fn(() => queueMicrotask(answerTool));
     const spy = vi.spyOn(CliProcess.prototype, "sendPrompt").mockImplementation(function (this: CliProcess, blocks) {
       send.call(this, blocks);
-      this.onHandoffCall({ name: "read", piCallId: "fixture-quota", arguments: {}, respond });
+      this.onHandoffCall({ name: "read", piCallId: "fixture-quota", arguments: {}, receivedAt: Date.now(), respond });
     });
     // The attribution owner has its own SQLite/ACP witness tests. Inject its
     // verified terminal counts here only to check the provider uses them.
@@ -547,7 +552,7 @@ describe("recorded agy capacity notices over ACP", () => {
     const respond = vi.fn(() => queueMicrotask(answerTool));
     const spy = vi.spyOn(CliProcess.prototype, "sendPrompt").mockImplementation(function (this: CliProcess, blocks) {
       send.call(this, blocks);
-      this.onHandoffCall({ name: "read", piCallId: "fixture", arguments: {}, respond });
+      this.onHandoffCall({ name: "read", piCallId: "fixture", arguments: {}, receivedAt: Date.now(), respond });
     });
     try {
       const call = await run().result();
@@ -559,7 +564,9 @@ describe("recorded agy capacity notices over ACP", () => {
         spy.mockRestore();
       }
       const result = await run([user, call, { role: "toolResult", toolName: "read", toolCallId: "fixture", content: "ground truth" }]).result();
-      expect(result).toMatchObject({ stopReason: "error", content: [], errorMessage: /UNAVAILABLE.*not retried/i, usage: { input: null } });
+      expect(result).toMatchObject({ stopReason: "error", content: [], usage: { input: null } });
+      expect(result.errorMessage).toMatch(/^agy's turn failed while Pi ran its tools; agy's message is kept out of this field/);
+      expect(result.errorMessage).not.toMatch(/UNAVAILABLE|503/);
       expect(isRetryableAssistantError(result)).toBe(false);
       expect(respond).toHaveBeenCalledTimes(warm ? 1 : 0);
     } finally { spy.mockRestore(); }
@@ -609,7 +616,9 @@ describe("recorded agy capacity notices over ACP", () => {
     version = "1.5.24";
     hiddenReply = kind => kind === phase ? answer(capacity.recovered) : undefined;
     const result = await run(phase === "staged" ? [...history, ...afterTool] : afterTool).result();
-    expect(result).toMatchObject({ stopReason: "error", content: [], errorMessage: /UNAVAILABLE.*not retried/i });
+    expect(result).toMatchObject({ stopReason: "error", content: [] });
+    expect(result.errorMessage).toMatch(/^agy's turn failed while Pi ran its tools; agy's message is kept out of this field/);
+    expect(result.errorMessage).not.toMatch(/UNAVAILABLE|503/);
     expect(isRetryableAssistantError(result)).toBe(false);
     expect(prompts).toHaveLength(phase === "staged" ? 2 : 1);
   });
@@ -793,7 +802,7 @@ describe("versioned agent proof over ACP", () => {
     await (await open()).retire();
     const cli = await open();
     prompts = [];
-    expect(() => cli.sendPrompt([{ type: "text", text: "x".repeat(200000) }])).toThrow(/192,000/);
+    expect(() => cli.sendPrompt([{ type: "text", text: "x".repeat(200000) }])).toThrow(/192000/);
     expect(prompts).toEqual([]);
     await send(cli);
     expect(prompts[0]).toEqual([{ type: "text", text: preface }, ...realPrompt]);
@@ -827,7 +836,7 @@ describe("versioned agent proof over ACP", () => {
     const original = CliProcess.prototype.sendPrompt;
     const send = vi.spyOn(CliProcess.prototype, "sendPrompt").mockImplementation(function (this: CliProcess, blocks) {
       original.call(this, blocks);
-      this.onHandoffCall({ name: "capture", piCallId: "fake-call", arguments: {}, respond });
+      this.onHandoffCall({ name: "capture", piCallId: "fake-call", arguments: {}, receivedAt: Date.now(), respond });
     });
     try {
       const run = (messages: any[]) => streamViaAcp({ ...model, id: oss }, { messages }, { cwd, sessionId: "oss" }).result();
@@ -945,7 +954,7 @@ describe("versioned agent proof over ACP", () => {
     vi.mocked(spawnAgy).mockImplementationOnce(input => {
       const proc = fakeAgy(input);
       Object.assign(proc, { pid: 1234, kill() { Object.assign(proc, { killed: true }); return true; } });
-      releaseExit = () => proc.emit("exit", 0, null);
+      releaseExit = () => { proc.emit("exit", 0, null); (proc.stdout as any).end(); proc.emit("close", 0, null); };
       return proc;
     });
     const first = await run([user]);
@@ -998,7 +1007,7 @@ describe("versioned agent proof over ACP", () => {
     const original = CliProcess.prototype.sendPrompt;
     const send = vi.spyOn(CliProcess.prototype, "sendPrompt").mockImplementation(function (this: CliProcess, blocks) {
       original.call(this, blocks);
-      this.onHandoffCall({ name: "read", piCallId: "read-call", arguments: {}, respond });
+      this.onHandoffCall({ name: "read", piCallId: "read-call", arguments: {}, receivedAt: Date.now(), respond });
     });
     const cancel = new AbortController();
     try {
@@ -1039,7 +1048,7 @@ describe("versioned agent proof over ACP", () => {
     const original = CliProcess.prototype.sendPrompt;
     const send = vi.spyOn(CliProcess.prototype, "sendPrompt").mockImplementation(function (this: CliProcess, blocks) {
       original.call(this, blocks);
-      this.onHandoffCall({ name: "read", piCallId: "read-call", arguments: {}, respond });
+      this.onHandoffCall({ name: "read", piCallId: "read-call", arguments: {}, receivedAt: Date.now(), respond });
     });
     async function deliver(content: object[], isError = false, sessionId = "unverified") {
       const cancel = new AbortController();
@@ -1082,7 +1091,7 @@ describe("versioned agent proof over ACP", () => {
     }
   });
 
-  it.each(["1.5.30", "1.6.1"])("tells the model and Pi when agy %s would withhold an image result", async build => {
+  it.each(["1.5.30", "1.6.2"])("tells the model and Pi when agy %s would withhold an image result", async build => {
     blockRealPrompt = true;
     version = build;
     const measured = build === "1.5.30";
@@ -1092,7 +1101,7 @@ describe("versioned agent proof over ACP", () => {
     const original = CliProcess.prototype.sendPrompt;
     const send = vi.spyOn(CliProcess.prototype, "sendPrompt").mockImplementation(function (this: CliProcess, blocks) {
       original.call(this, blocks);
-      this.onHandoffCall({ name: "read", piCallId: "read-call", arguments: {}, respond });
+      this.onHandoffCall({ name: "read", piCallId: "read-call", arguments: {}, receivedAt: Date.now(), respond });
     });
     async function deliver(content: object[]) {
       const cancel = new AbortController();
@@ -1121,11 +1130,11 @@ describe("versioned agent proof over ACP", () => {
       expect(sent.content.some((block: any) => block.type === "image")).toBe(false);
       expect(sent.content).toEqual([{ type: "text", text: expect.stringMatching(
         /^\[Image not delivered: this tool result contained an image of 10,241 bytes, but agy shows the model only images of up to 10,240 bytes\. You have not seen it\. Do not describe it or claim any visual inspection of it/) }, label]);
-      const message = `agy ${build} did not show the model read's 10,241-byte image (limit 10,240 bytes${measured ? "" : ", last measured on agy 1.6.0; unverified for 1.6.1"}); the model was told it has not seen it. Pi kept the full result.`;
+      const message = `agy ${build} cannot show the model read's 10,241-byte image (limit 10,240 bytes${measured ? "" : ", last measured on agy 1.6.1; unverified for 1.6.2"}); agy's answer with that result leaves it out and says the model has not seen it. Pi kept the full result.`;
       expect(notify.mock.calls.flat()).toEqual([message]);
       expect(imageNotices()).toEqual([{
         message, surface: "screen", tool: "read",
-        image: { bytes: 10_241, mimeType: "image/png", agyVersion: build, delivery: "withheld", limitBytes: 10_240, limitMeasuredOn: measured ? "1.5.30" : "1.6.0", limitVerified: measured },
+        image: { bytes: 10_241, mimeType: "image/png", agyVersion: build, delivery: "withheld", limitBytes: 10_240, limitMeasuredOn: measured ? "1.5.30" : "1.6.1", limitVerified: measured },
       }]);
       expect(readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8")).not.toContain("10,241-byte image");
     } finally {
@@ -1172,7 +1181,7 @@ describe("versioned agent proof over ACP", () => {
   it("rejects an MCP handoff while staging instead of queuing it for Pi", async () => {
     const cli = await open();
     const respond = vi.fn();
-    onStage = () => cli.onHandoffCall({ name: "read", piCallId: "fake-call", arguments: {}, respond });
+    onStage = () => cli.onHandoffCall({ name: "read", piCallId: "fake-call", arguments: {}, receivedAt: Date.now(), respond });
     await cli.sendStagedPrompt([{ type: "text", text: "More context follows before the final request" }]);
     expect(respond).toHaveBeenCalledWith(expect.objectContaining({ isError: true }));
     expect(cli.hasPendingHandoffs).toBe(false);
@@ -1196,8 +1205,9 @@ describe("versioned agent proof over ACP", () => {
     prompts = [];
     const first = { role: "user", content: "hello" };
     const output = await run([first]).result();
-    const huge = await run([first, output, { role: "user", content: "x".repeat(200000) }]).result();
-    expect(huge.errorMessage).toMatch(/192,000 bytes/);
+    // The message being sent is split across parts; an oversized earlier one is still refused before sending.
+    const huge = await run([first, output, { role: "user", content: "x".repeat(200000) }, { role: "user", content: "and this" }]).result();
+    expect(huge.errorMessage).toMatch(/192000 bytes.*message 1\/2 alone exceeds one turn/);
     expect(huge.content).toEqual([]);
     expect(prompts).toHaveLength(1);
     const retry = await run([first, output, huge, { role: "user", content: "small retry" }]).result();
@@ -1350,7 +1360,7 @@ describe("long Pi tool results through agy", () => {
       ...Array.from({ length: pages - 1 }, (_, i) => ({ event: "read", toolCallId: call.id, tool: "read", bytes, pages, page: i + 2 })),
     ]);
     expect(readFileSync(join(process.env.PI_AGY_TETHER_HOME!, "transport.log"), "utf8"))
-      .toContain(`agy receives read's ${Buffer.byteLength(body)}-byte result as ${delivered.length} pages`);
+      .toContain(`agy's answer with read's ${Buffer.byteLength(body)}-byte result is ${delivered.length} pages`);
     // Paged delivery is whole: no loss is reported for it.
     expect(shown).toEqual([]);
     delete options.notify;
@@ -1425,7 +1435,7 @@ describe("long Pi tool results through agy", () => {
       "agy cannot verify intact delivery of read (error result); Pi kept the full result.",
     ]);
     expect(notices.filter(n => n.surface === "screen").map(n => n.image?.bytes ?? "result")).toEqual([10_241, 11_429, "result"]);
-    expect(shown.at(-1)).toMatch(/^agy could not be given read's result: .* the model was told it has not seen the result\./);
+    expect(shown.at(-1)).toMatch(/^agy's answer with read's result is a refusal: .* the refusal says the model has not seen it\./);
   });
 
   it("reports no text clip or offload for a result it refused to send", async () => {
@@ -1433,7 +1443,7 @@ describe("long Pi tool results through agy", () => {
     expect(response.content[0].text).toMatch(/^\[Result not delivered:/);
     expect(shown.some(message => /file link|clipped/.test(message))).toBe(false);
     expect(notices.some(n => /file link|clipped/.test(n.message))).toBe(false);
-    expect(shown.at(-1)).toMatch(/^agy could not be given read's result/);
+    expect(shown.at(-1)).toMatch(/^agy's answer with read's result is a refusal/);
   });
 
   it("refuses only above the page budget, counted in UTF-8 bytes", async () => {
@@ -1448,7 +1458,7 @@ describe("long Pi tool results through agy", () => {
     expect(over.response.content[0].text).toMatch(/^\[Result not delivered:/);
   });
 
-  it.each(["1.5.30", "1.6.0", "1.6.1"])("on %s states long text beside a fitting image as not delivered, one byte over the page budget", async build => {
+  it.each(["1.5.30", "1.6.0", "1.6.1", "1.6.2"])("on %s states long text beside a fitting image as not delivered, one byte over the page budget", async build => {
     const fitting = png(10_240);
     const body = (bytes: number) => "é".repeat(Math.floor(bytes / 2)) + "a".repeat(bytes % 2);
     const atLimit = await firstResponse([{ type: "text", text: body(PAGE_BYTES) }, fitting], false, "read", build);
@@ -1457,7 +1467,7 @@ describe("long Pi tool results through agy", () => {
     const over = await firstResponse([{ type: "text", text: body(PAGE_BYTES + 1) }, fitting], false, "read", build);
     expect(over.response.content).toEqual([{ type: "text", text: expect.stringMatching(
       /^\[Result not delivered: this tool result \(10,163 bytes of text and an image\) .* You have not seen any of it;/) }]);
-    const message = "agy could not be given read's result: it holds an image, so it could not be paged, and it is too large for one tool result; the model was told it has not seen the result. Pi kept the full result.";
+    const message = "agy's answer with read's result is a refusal: it holds an image, so it could not be paged, and it is too large for one tool result, so the refusal says the model has not seen it. Pi kept the full result.";
     expect(over.shown).toEqual([message]);
     expect(over.notices.filter(n => n.surface === "screen")).toEqual([{ surface: "screen", tool: "read", message }]);
   });
@@ -1539,4 +1549,202 @@ it.each([false,true])('page fetches keep spend whole (a later Pi tool call: %s)'
  expect(observed.reduce((a,b)=>a+b,0)).toEqual(total);
  expect(turns.reduce((a,b)=>a+b,0)).toEqual(total);
  }finally{db.close()}
+});
+
+describe("restart after an unread tool result, through the real open", () => {
+  const flushIo = () => new Promise<void>(resolve => setImmediate(resolve));
+  it.each(["1.5.12", "1.5.24", "1.5.30"])("on %s journals every marker turn's totals and refuses oversized history with how to go on", async build => {
+    const handoffSocket = await startHandoffBroker();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }); vi.stubEnv("PI_AGY_TETHER_VERIFY", "always");
+    try {
+      version = build;
+      const observations: any[] = [], msg: any[] = [{ role: "user", content: "start" }];
+      const tools = [{ name: "bash", inputSchema: { type: "object", properties: {} } }];
+      const model: any = { id: hydrogen, provider: "pi-agy-tether", cost: { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 } };
+      const run = () => streamViaAcp(model, { messages: [...msg], tools } as any, { cwd, sessionId: "fixture", reasoning: "high",
+        prepareMcp: async () => ({ tools, handoffSocket }), recordUsageObservation: (o: any) => observations.push(o) } as any).result();
+      let cli: any, end: any; const markerTotals: number[] = [];
+      const orig = CliProcess.open;
+      vi.spyOn(CliProcess, "open").mockImplementation(async input => cli = await orig.call(CliProcess, input));
+      hiddenReply = (kind, normal) => kind === "marker" ? (update, done) => {
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: normal } });
+        const totalTokens = markerTotals.length + 7; markerTotals.push(totalTokens);
+        done({ stopReason: "end_turn", usage: { inputTokens: totalTokens - 1, outputTokens: 1, totalTokens } });
+      } : undefined;
+      promptReply = (_update, done) => { end = done; };
+      const first = run(); await flushIo(); if (!cli) throw new Error((await first).errorMessage);
+      const answers: any[] = [];
+      cli.onHandoffCall({ name: "bash", piCallId: "A", arguments: { command: "build" }, receivedAt: Date.now(), respond: (x: any) => answers.push(x) });
+      msg.push(await first); vi.advanceTimersByTime(ANSWER_BEFORE_MS); expect(answers[0].content[0].text).toContain("still running");
+      end({ stopReason: "end_turn", usage: { inputTokens: 17, outputTokens: 1, totalTokens: 18 } }); await flushIo();
+      msg.push({ role: "toolResult", toolCallId: "A", toolName: "bash", content: [{ type: "text", text: "x".repeat(192000) }] }, { role: "user", content: "steer" });
+      const refused = await run(); const retry = await run();
+      await retireAllCliProcesses("test");
+      expect(refused.errorMessage).toMatch(/bash \(call A\).*\/compact.*\/tree/);
+      expect(retry.errorMessage).toMatch(/\/compact.*\/tree/);
+      expect(isRetryableAssistantError(refused)).toBe(false); expect(isRetryableAssistantError(retry)).toBe(false);
+      const unattached = observations.filter(o => o.unattached).map(o => [o.purpose, o.acpTerminalUsage?.totalTokens]);
+      expect(unattached).toEqual([["verify", markerTotals[0]], ["prompt", 18], ...markerTotals.slice(1).map(t => ["verify", t])]);
+    } finally { vi.restoreAllMocks(); vi.useRealTimers(); }
+  });
+});
+
+describe("a step committed between two observers", () => {
+  it("is recorded once by the next prompt, flagged as possibly the marker's, never skipped by both", async () => {
+    version = "1.5.30"; vi.stubEnv("PI_AGY_TETHER_VERIFY", "always");
+    const dir = join(appDataDir(), "conversations"); mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(join(dir, FAKE_SESSION + ".db"));
+    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)");
+    const step = (idx: number, n: number) => db.prepare("INSERT INTO steps VALUES(?,?,?)").run(idx, 15, pbInference(idx, idx - 1, Buffer.from([74, 4, 16, n - 1, 24, 1]).toString("hex"), FAKE_SESSION));
+    const begin = PromptUsage.begin;
+    // The marker's step is committed after its observer's last read, as the prompt's observer begins.
+    const spy = vi.spyOn(PromptUsage, "begin").mockImplementation(function (...args: Parameters<typeof begin>) {
+      if (spy.mock.calls.length === 2) step(1, 7);
+      return begin.apply(PromptUsage, args);
+    });
+    try {
+      hiddenReply = (_k, normal) => (update, done) => {
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: normal } });
+        done({ stopReason: "end_turn" });
+      };
+      promptReply = (update, done) => {
+        step(2, 18); update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "final" } });
+        done({ stopReason: "end_turn", usage: { inputTokens: 17, outputTokens: 1, totalTokens: 18 } });
+      };
+      const observations: any[] = [];
+      const record = (o: any) => observations.push(o);
+      const cli = await open(hydrogen, { recordUsageObservation: record });
+      let charge: any;
+      await new Promise<void>((res, rej) => {
+        cli.attach({ onUpdate() {}, onPromptResult: r => { charge = cli.terminalUsage(r.usage, 18); res(); }, onFatal: rej, onClose: rej, onHandoffCall: rej });
+        cli.sendPrompt(realPrompt, record);
+      });
+      await cli.retire();
+      expect(spy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(observations.flatMap(o => o.rows.map((r: any) => r.idx)).sort()).toEqual([1, 2]);
+      expect(charge.confidence.reason).toContain("hidden setup marker turn had no readable step");
+    } finally { spy.mockRestore(); db.close(); }
+  });
+});
+
+describe("setup marker doubt across an empty staging turn", () => {
+  it.each(["late", "early"])("%s marker step: the doubt reaches the prompt only while no hidden turn saw a step", async kind => {
+    version = "1.5.30"; vi.stubEnv("PI_AGY_TETHER_VERIFY", "always");
+    const dir = join(appDataDir(), "conversations"); mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(join(dir, FAKE_SESSION + ".db"));
+    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)");
+    const step = (idx: number, n: number) => db.prepare("INSERT INTO steps VALUES(?,?,?)").run(idx, 15, pbInference(idx, idx - 1, Buffer.from([74, 4, 16, n - 1, 24, 1]).toString("hex"), FAKE_SESSION));
+    const stats = (t: number) => ({ inputTokens: t - 1, outputTokens: 1, totalTokens: t });
+    try {
+      hiddenReply = (marker, normal) => (update, done) => {
+        if (marker === "marker" && kind === "early") step(1, 7);
+        if (marker === "staged" && kind === "early") step(2, 8);
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: normal } });
+        done({ stopReason: "end_turn", usage: stats(marker === "marker" ? 7 : 8) });
+      };
+      promptReply = (update, done) => {
+        if (kind === "late") { step(1, 7); step(2, 8); }
+        step(3, 18); update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "final" } });
+        done({ stopReason: "end_turn", usage: stats(18) });
+      };
+      const observations: any[] = [];
+      const record = (o: any) => observations.push(o);
+      const cli = await open(hydrogen, { recordUsageObservation: record });
+      await cli.sendStagedPrompt([{ type: "text", text: "More context follows before the final request" }], undefined, record);
+      await new Promise<void>((res, rej) => {
+        cli.attach({ onUpdate() {}, onPromptResult: () => res(), onFatal: rej, onClose: rej, onHandoffCall: rej });
+        cli.sendPrompt(realPrompt, record);
+      });
+      await cli.retire();
+      const doubted = (purpose: string) => observations.filter(o => o.purpose === purpose).some(o => (o.confidence?.reason ?? "").includes("hidden setup marker turn had no readable step"));
+      expect(doubted("prompt")).toBe(kind === "late");
+      expect(observations.flatMap(o => o.rows.map((r: any) => r.idx)).sort()).toEqual([1, 2, 3]);
+    } finally { db.close(); }
+  });
+});
+
+describe("image tool usage", () => {
+  it.each(["success", "missing", "marker-mismatch", "exit-during-verify"])("%s: journals every terminal it received, and a successful result carries its own once", async kind => {
+    version = "1.5.30"; vi.stubEnv("PI_AGY_TETHER_VERIFY", "always");
+    const dir = join(appDataDir(), "conversations"); mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(join(dir, FAKE_SESSION + ".db"));
+    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)");
+    const step = (idx: number, n: number) => db.prepare("INSERT INTO steps VALUES(?,?,?)").run(idx, 15, pbInference(idx, idx - 1, Buffer.from([74, 4, 16, n - 1, 24, 1]).toString("hex"), FAKE_SESSION));
+    let tool: any; const entries: any[] = []; const observations: any[] = []; const recorderFor: string[] = [];
+    registerImageTool({ registerTool: (t: any) => { tool = t; }, appendEntry: (type: string, data: unknown) => entries.push([type, data]) } as any,
+      modelId => { recorderFor.push(modelId); return o => observations.push(o); });
+    try {
+      hiddenReply = (_k, normal) => (update, done) => {
+        step(1, 7);
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: kind === "marker-mismatch" ? "wrong marker" : normal } });
+        done({ stopReason: "end_turn", usage: { inputTokens: 6, outputTokens: 1, totalTokens: 7 } });
+      };
+      if (kind === "missing") imageFault = "missing";
+      imageExit = kind === "exit-during-verify";
+      imageUsage = { inputTokens: 17, outputTokens: 1, totalTokens: 18 };
+      const ctx = { model: { provider: "pi-agy-tether", id: hydrogen }, sessionManager: { getSessionId: () => "pi-image" } };
+      const result = await tool.execute("call", { prompt: "A white image", aspectRatio: "1:1" }, undefined, undefined, ctx);
+      expect(recorderFor).toEqual([hydrogen]);
+      const ok = kind === "success" || kind === "exit-during-verify";
+      expect(!!result.isError).toBe(!ok);
+      const unattached = observations.filter(o => o.unattached).map(o => [o.purpose, o.acpTerminalUsage?.totalTokens]);
+      expect(unattached).toContainEqual(["verify", 7]);
+      if (ok) {
+        expect(result.usage.totalTokens).toBe(18);
+        // Carried by the tool result, so never journaled again as an unattached terminal.
+        expect(unattached.filter(([purpose]) => purpose === "prompt")).toEqual([]);
+      }
+      if (kind === "missing") expect(unattached).toContainEqual(["prompt", 18]);
+    } finally { db.close(); imageFault = undefined; imageUsage = undefined; imageExit = false; }
+  });
+});
+
+describe("setup marker usage across the first prompt's start", () => {
+  it.each(["normal", "late-before-baseline", "locked-baseline", "late-after-baseline", "late-after-baseline-no-acp"])("%s: records each step once, attributes it when the order proves it, flags it otherwise", async kind => {
+    version = "1.5.30"; vi.stubEnv("PI_AGY_TETHER_VERIFY", "always");
+    const dir = join(appDataDir(), "conversations"); mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(join(dir, FAKE_SESSION + ".db"));
+    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)");
+    const step = (idx: number, n: number) => db.prepare("INSERT INTO steps VALUES(?,?,?)").run(idx, 15, pbInference(idx, idx - 1, Buffer.from([74, 4, 16, n - 1, 24, 1]).toString("hex"), FAKE_SESSION));
+    const stats = (t: number) => ({ inputTokens: t - 1, outputTokens: 1, totalTokens: t });
+    const late = kind.startsWith("late-");
+    try {
+      hiddenReply = (_k, normal) => (update, done) => {
+        if (!late) step(1, 7);
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: normal } });
+        done({ stopReason: "end_turn", usage: stats(7) });
+      };
+      promptReply = (update, done) => {
+        if (kind === "locked-baseline") db.exec("COMMIT");
+        if (kind.startsWith("late-after")) step(1, 7);
+        step(2, 18); update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "final" } });
+        done({ stopReason: "end_turn", usage: kind.includes("no-acp") ? undefined : stats(18) });
+      };
+      const observations: any[] = [];
+      const cli = await open(hydrogen, { recordUsageObservation: (o: any) => observations.push(o) });
+      if (kind === "locked-baseline") db.exec("BEGIN EXCLUSIVE");
+      if (kind === "late-before-baseline") step(1, 7);
+      let charge: any;
+      await new Promise<void>((res, rej) => {
+        cli.attach({ onUpdate() {}, onPromptResult: r => { charge = cli.terminalUsage(r.usage, 18); res(); }, onFatal: rej, onClose: rej, onHandoffCall: rej });
+        cli.sendPrompt(realPrompt, (o: any) => observations.push(o));
+      });
+      await cli.retire();
+      const rows = observations.flatMap(o => o.rows.map((r: any) => [o.purpose, r.idx]));
+      // Each step is recorded exactly once, whichever turn it is attributed to.
+      expect(rows.map(([, idx]: any) => idx).sort()).toEqual([1, 2]);
+      const proven = kind === "normal" || kind === "late-before-baseline";
+      if (proven) {
+        expect(rows).toEqual([["verify", 1], ["prompt", 2]]);
+        expect(charge.totalTokens).toBe(18);
+        // A marker whose step was readable passes no doubt on to the prompt.
+        expect(observations.map(o => o.confidence?.reason ?? "").filter(r => r.includes("no readable step"))).toEqual([]);
+      } else {
+        const reasons = observations.filter(o => o.purpose === "prompt").map(o => o.confidence.reason ?? "");
+        expect(reasons.length).toBeGreaterThan(0);
+        expect(reasons.every(r => r.includes("hidden setup marker turn had no readable step"))).toBe(true);
+        if (charge) expect(charge.confidence.reason).toContain("hidden setup marker turn had no readable step");
+      }
+    } finally { db.close(); }
+  });
 });

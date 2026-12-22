@@ -39,7 +39,9 @@ clean=(env -i "PATH=$smoke_dir/bin:$PATH" "HOME=$smoke_dir/user-home" "TMPDIR=$s
   "XDG_CACHE_HOME=$smoke_dir/cache" "XDG_STATE_HOME=$smoke_dir/state" "XDG_RUNTIME_DIR=$smoke_dir/runtime"
   "PI_CODING_AGENT_DIR=$smoke_dir/agent" "PI_CODING_AGENT_SESSION_DIR=$smoke_dir/agent/sessions"
   "npm_config_cache=${npm_config_cache:-$smoke_dir/cache}" "PI_AGY_TETHER_CLI=$smoke_dir/bin/agy"
-  "SMOKE_PI_WORKSPACE=$smoke_dir/cwd" PI_OFFLINE=1 PI_TELEMETRY=0 PI_SKIP_VERSION_CHECK=1 CI=1)
+  "SMOKE_PI_WORKSPACE=$smoke_dir/cwd" PI_OFFLINE=1 PI_TELEMETRY=0 PI_SKIP_VERSION_CHECK=1 CI=1
+  # A write-narrowed host supplies the runtime base here (core keeps it outside TMPDIR).
+  ${PI_TETHER_RUNTIME_DIR:+"PI_TETHER_RUNTIME_DIR=$PI_TETHER_RUNTIME_DIR"})
 
 if (( $# > 1 )); then
   printf 'Usage: %s [package.tgz]\n' "$0" >&2

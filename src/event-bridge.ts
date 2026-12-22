@@ -92,6 +92,12 @@ export interface AgyUsage extends UsageCounters {
   missing?: (keyof UsageCounters)[];
   /** Uncertainty about how the reported counters relate, for the journal. */
   notes?: string[];
+  /**
+   * The last counted step made a call and no later step was recorded: these
+   * counts include no generated reply, so they cannot show that text after
+   * it was the model's own rather than an agy notice.
+   */
+  endsOnCall?: true;
 }
 
 /**
@@ -376,7 +382,7 @@ export function createEventBridge(
     applyResult,
     appendMarker,
     vendorFailure: (stopReason, counts) => notices.terminalFailure(
-      stopReason, hasGeneratedOutput(counts.output, counts.reasoning), () => output.content.length > 0,
+      stopReason, !counts.endsOnCall && hasGeneratedOutput(counts.output, counts.reasoning), () => output.content.length > 0,
     ),
     sawNotFound: notices.sawNotFound,
     finalizeBlocks() { notices.flush(); closeBlocks(); },

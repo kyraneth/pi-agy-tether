@@ -10,10 +10,26 @@ type StepUsageRow = { idx: number; timestamp: string | null; origin: StepOrigin 
   [K in Exclude<keyof UsageCounters, "totalTokens">]: number | null;
 };
 
+/** Journal entry for an ACP prompt terminal that no Pi message carries. */
+export const PROMPT_TERMINAL_ENTRY = "pi-agy-tether:prompt-terminal";
+
 export interface UsageObservation {
   conversationId: string;
   baselineIdx: number | null;
   phase: "handoff" | "terminal" | "retired";
+  /**
+   * `staged`: a hidden context turn that replays Pi's history; `verify`: the
+   * hidden marker turn that checks agy loaded the tether's agent. Neither has
+   * a Pi message of its own.
+   */
+  purpose: "prompt" | "staged" | "verify" | "between";
+  /**
+   * Set on one extra observation when an ACP terminal reaches no Pi message
+   * (a staged turn, or a prompt retired with its result unread): its raw
+   * counters are the only record of that terminal. Cumulative for the prompt;
+   * never add them to step rows.
+   */
+  unattached?: true;
   /** New or changed observations; upsert by conversationId/idx, never sum with turns. */
   rows: StepUsageRow[];
   databaseReadable: boolean;
@@ -190,7 +206,11 @@ function readDatabase<T>(path: string, read: (db: import("node:sqlite").Database
 }
 
 function readPromptSteps(path: string, afterIdx: number): DecodedRow[] | undefined {
-  return readDatabase(path, connection => {
+  return readDatabase(path, connection => decodeSteps(connection, afterIdx));
+}
+
+function decodeSteps(connection: import("node:sqlite").DatabaseSync, afterIdx: number): DecodedRow[] | undefined {
+  {
     const out: DecodedRow[] = [];
     for (const row of connection.prepare(
       "SELECT idx, step_type, metadata FROM steps WHERE step_type IN (15, 132) AND idx > ? ORDER BY idx",
@@ -223,7 +243,17 @@ function readPromptSteps(path: string, afterIdx: number): DecodedRow[] | undefin
       }
     }
     return out;
-  });
+  }
+}
+
+/** The journal row for one inference step, and the signature that says whether it changed. */
+function stepRow({ idx, timestamp, origin, counts: step }: { idx: number; timestamp?: string | null; origin?: StepOrigin; counts?: Counts }): StepUsageRow {
+  return { idx, timestamp: timestamp ?? null, origin: origin ?? null, input: step?.input ?? null, output: step?.output ?? null,
+    cacheRead: step?.cacheRead ?? null, cacheWrite: step?.cacheWrite ?? null, reasoning: step?.reasoning ?? null };
+}
+
+function stepSignature(row: DecodedInference): string {
+  return JSON.stringify(stepRow(row));
 }
 
 function hasSessionOrigin(row: DecodedRow, sessionId: string): row is DecodedRow & { origin: StepOrigin } {
@@ -356,6 +386,8 @@ export class PromptUsage {
   private handoffs = 0;
   private lastExecutionIdx?: number;
   private terminalObserved = false;
+  /** What this prompt is for; set once after `begin`. */
+  purpose: UsageObservation["purpose"] = "prompt";
   private cursor?: number;
   private lastToolIdx?: number;
 
@@ -370,28 +402,82 @@ export class PromptUsage {
     this.cursor = this.lastToolIdx = baseline;
   }
 
+  /**
+   * The prompt's interval is what the database holds after this sample. Any
+   * step at or below the sample that no observer has recorded (committed
+   * after an earlier observer's last read, or while its read failed) is
+   * journaled once here as `between`: kept, charged to no Pi turn.
+   */
   static begin(path: string, sessionId: string, version: string, record?: RecordUsageObservation,
     observed = new Map<number, string>(),
+    /**
+     * Set after an earlier observer on this conversation in this process: the
+     * first baseline any of them read (`null` if that read failed). Steps above
+     * it and at or below this sample that nobody recorded are journaled as
+     * `between`; steps at or below it predate the process and are not its own.
+     */
+    firstBaseline?: number | null,
   ): PromptUsage {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId))
       return new PromptUsage(undefined, sessionId, version, undefined, record, observed);
     const db = join(path, "conversations", `${sessionId}.db`);
-    let cursor = readDatabase(db, connection => connection.prepare(
-      "SELECT coalesce(max(idx), -1) AS cursor FROM steps",
-    ).get()?.cursor);
+    // The sample and the steps no observer recorded come from one read
+    // snapshot: neither can see a commit the other misses.
+    let earlierRows: DecodedRow[] | undefined;
+    let cursor = readDatabase(db, connection => {
+      connection.exec("BEGIN");
+      try {
+        const sampled = connection.prepare("SELECT coalesce(max(idx), -1) AS cursor FROM steps").get()?.cursor;
+        if (firstBaseline !== undefined && record && typeof sampled === "number" && sampled >= 0) {
+          const rows = decodeSteps(connection, firstBaseline ?? -1);
+          if (!rows) return undefined;
+          earlierRows = rows.filter(row => row.idx <= sampled);
+        }
+        return sampled;
+      } finally {
+        connection.exec("COMMIT");
+      }
+    });
     if (cursor === undefined) {
       try { lstatSync(db); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") cursor = -1;
       }
     }
-    return new PromptUsage(db, sessionId, version,
-      typeof cursor === "number" && Number.isSafeInteger(cursor) ? cursor : undefined, record, observed);
+    const baseline = typeof cursor === "number" && Number.isSafeInteger(cursor) ? cursor : undefined;
+    if (earlierRows && baseline !== undefined) {
+      const earlier = new PromptUsage(db, sessionId, version, undefined, record, observed);
+      earlier.purpose = "between";
+      earlier.recordUnrecorded(earlierRows, firstBaseline === null);
+    }
+    const usage = new PromptUsage(db, sessionId, version, baseline, record, observed);
+    if (typeof firstBaseline === "number") usage.floor = firstBaseline;
+    return usage;
+  }
+
+  /** Steps at or below this predate this process: an unbound read (unreadable sample) starts above it. */
+  private floor?: number;
+
+  /**
+   * Journal every step before this prompt's sample that no observer recorded,
+   * or recorded with different contents (counters that became readable),
+   * charged to no turn.
+   */
+  private recordUnrecorded(rows: DecodedRow[], floorUnknown: boolean): void {
+    if (!inferences(rows).some(row => this.observed.get(row.idx) !== stepSignature(row))) return;
+    this.observe("retired", rows, { ...acpUsage(undefined), confidence: this.confidence(
+      "step committed before this prompt began that no earlier observation recorded; charged to no Pi turn" +
+      (floorUnknown ? "; the first observer's baseline was unreadable, so this step may predate this process" : "")) });
   }
 
   // With no baseline, the conversation is readable evidence but not a prompt
   // interval. The adapter leaves such observations unbound to a Pi turn.
-  private read() { return this.path ? readPromptSteps(this.path, this.baseline ?? -1) : undefined; }
+  /** The step this prompt's interval starts after; undefined if the sample failed. */
+  get baselineIdx(): number | undefined {
+    return this.baseline;
+  }
+
+  private read() { return this.path ? readPromptSteps(this.path, this.baseline ?? this.floor ?? -1) : undefined; }
 
   private confidence(
     reason: string | null,
@@ -402,21 +488,30 @@ export class PromptUsage {
     const versionReason = versionVerified ? null : "agy version has not been verified against live ACP";
     return {
       basis, agyVersion: this.version, versionVerified,
-      reason: [versionReason, reason].filter(Boolean).join("; ") || null,
+      reason: [versionReason, this.uncertainty, reason].filter(Boolean).join("; ") || null,
       ...(reconciliation ? { reconciliation } : {}),
     };
   }
 
+  /** Uncertainty inherited from an earlier prompt on this conversation, stated on every observation. */
+  uncertainty?: string;
+  private sawInference = false;
+
+  /** Whether no step of this prompt was readable by the time it was retired. */
+  get stepsUnseen(): boolean {
+    return this.path !== undefined && !this.sawInference;
+  }
+
   private observe(
     phase: UsageObservation["phase"], rows: DecodedRow[] | undefined, counts: Counts,
-    contextTokens?: number, acp?: AcpPromptResult["usage"],
+    contextTokens?: number, acp?: AcpPromptResult["usage"], unattached = false,
   ): Counts {
     if (this.record) {
       const updates: StepUsageRow[] = [];
       const signatures = new Map<number, string>();
       for (const { idx, timestamp, origin, counts: step } of inferences(rows)) {
-        const row = { idx, timestamp, origin: origin ?? null, input: step?.input ?? null, output: step?.output ?? null,
-          cacheRead: step?.cacheRead ?? null, cacheWrite: step?.cacheWrite ?? null, reasoning: step?.reasoning ?? null };
+        this.sawInference = true;
+        const row = stepRow({ idx, timestamp, origin, counts: step });
         const signature = JSON.stringify(row);
         if (this.observed.get(idx) !== signature) {
           signatures.set(idx, signature);
@@ -426,7 +521,7 @@ export class PromptUsage {
       if (phase === "retired" && this.terminalObserved && !updates.length) return counts;
       const observation = {
         conversationId: this.sessionId, baselineIdx: this.baseline ?? null,
-        phase, databaseReadable: rows !== undefined,
+        phase, purpose: this.purpose, databaseReadable: rows !== undefined,
         confidence: counts.confidence!, acpContextTokens: contextTokens ?? null,
         ...(phase === "terminal" ? { acpTerminalUsage: rawTerminal(acp) } : {}),
       };
@@ -441,18 +536,51 @@ export class PromptUsage {
           return false;
         }
       };
-      if (!updates.length) attempt([]);
+      if (unattached) {
+        try {
+          this.record({ ...observation, rows: [], unattached: true });
+        } catch (error) {
+          logTransportFact(`Pi's journal did not record an agy prompt terminal that reached no Pi message (error code ${errorCode(error)}).`, { repeat: true });
+        }
+      } else if (!updates.length) attempt([]);
       for (const row of updates)
         if (attempt([row])) this.observed.set(row.idx, signatures.get(row.idx)!);
     }
     return counts;
   }
 
+  /** agy's ACP terminal for this prompt, held from the moment it arrives until something consumes it. */
+  private receivedTerminal?: { usage: AcpPromptResult["usage"] };
+
+  /**
+   * Record that agy's prompt ended with these totals. A Pi message consumes
+   * them through `terminal`; anything that ends this prompt otherwise (exit,
+   * retirement, a failure that wins the race, a staged turn) journals them
+   * once at `retired`, so received evidence is never dropped.
+   */
+  received(usage: AcpPromptResult["usage"]): void {
+    if (this.terminalObserved) return;
+    // Already finalized (an exit or retirement processed first): journal it now, once.
+    if (this.finalRecord) {
+      this.record = this.finalRecord;
+      this.finalRecord = undefined;
+      this.terminal(usage, undefined, true);
+      this.record = undefined;
+      return;
+    }
+    this.receivedTerminal = { usage };
+  }
+
+  /** The journal sink kept after `retired`, only for a terminal that arrives later. */
+  private finalRecord?: RecordUsageObservation;
+
   retired(): void {
     if (!this.record) return;
+    if (this.receivedTerminal && !this.terminalObserved) this.terminal(this.receivedTerminal.usage, undefined, true);
     this.observe("retired", this.read(), { ...acpUsage(undefined),
       confidence: this.confidence(this.terminalObserved ? "step became observable after ACP terminal"
         : "prompt retired without an observed ACP terminal") });
+    if (!this.terminalObserved) this.finalRecord = this.record;
     this.record = undefined;
   }
 
@@ -557,13 +685,18 @@ export class PromptUsage {
       mismatch ? { contextTokens: { agyStep: inference.counts.totalTokens, acp: contextTokens ?? null } } : undefined);
   }
 
-  terminal(usage: AcpPromptResult["usage"], contextTokens?: number): Counts {
+  /**
+   * `unattached`: this terminal reaches no Pi message (a staged turn, or a
+   * prompt retired with its result unread); its raw counters are journaled
+   * once on their own.
+   */
+  terminal(usage: AcpPromptResult["usage"], contextTokens?: number, unattached = false): Counts {
     this.terminalObserved = true;
     const acp = acpUsage(usage);
     const rows = this.read();
     const finish = (counts: Counts, reason: string | null, reconciliation?: UsageConfidence["reconciliation"],
       basis?: UsageConfidence["basis"]) => this.observe("terminal", rows,
-      { ...counts, confidence: this.confidence(reason, { ...reconciliation, acpTerminal: rawTerminal(usage) }, basis) }, contextTokens, usage);
+      { ...counts, confidence: this.confidence(reason, { ...reconciliation, acpTerminal: rawTerminal(usage) }, basis) }, contextTokens, usage, unattached);
     const unknown = (reason: string) => finish(acpUsage(undefined), reason);
     if (!rows || this.baseline === undefined || this.lastToolIdx === undefined || !this.resolveUnanchored(rows)) {
       const reason = !rows ? "step database unreadable" : "prompt or last handoff has no known step boundary";
@@ -574,7 +707,15 @@ export class PromptUsage {
     const tail = all.filter(row => row.idx > this.lastToolIdx!);
     const validTail = validateWitnessedSlice(rows, tail, this.sessionId, this.lastExecutionIdx);
     const latest = validTail ? tail.at(-1) : undefined;
-    if (!latest || rows.some(row => row.kind === "tool" && row.idx > latest.idx)) {
+    // The turn can end right after the last step made an internal result-page
+    // call the tether answered (a quota stop, say) with no later step. That
+    // step is still this turn's witnessed spend; what followed is unknown.
+    const after = latest ? rows.filter(row => row.kind === "tool" && row.idx > latest.idx) : [];
+    const endedOnInternalCall = after.length > 0 && after.every(row => this.internalCalls.some(call => {
+      const bound = bindToolCall(rows, this.sessionId, call);
+      return bound?.tool.idx === row.idx && bound.inference.idx === latest!.idx;
+    }));
+    if (!latest || (after.length > 0 && !endedOnInternalCall)) {
       const reason = "no attributable terminal step interval";
       return !this.handoffs && acp.present ? finish(acp, reason, undefined, "agy-acp-terminal") : unknown(reason);
     }
@@ -605,12 +746,15 @@ export class PromptUsage {
       ...(contextMismatch ? { contextTokens: { agyStep: latest.counts!.totalTokens, acp: contextTokens ?? null } } : {}),
     } : undefined;
     const reason = [promptMismatch ? "step database and ACP prompt totals did not reconcile" : null,
-      contextMismatch ? "terminal step differs from available ACP context occupancy" : null].filter(Boolean).join("; ") || null;
+      contextMismatch ? "terminal step differs from available ACP context occupancy" : null,
+      endedOnInternalCall ? "agy's turn ended after a call the tether answered itself (a result page or a repeated call) with no later step; any spend after it is unknown" : null].filter(Boolean).join("; ") || null;
     // A terminal without input, output and total is not a whole-turn figure:
     // the readable step database is, and the terminal stays in reconciliation.
     const acpWhole = acp.present && !acp.notes?.length &&
       !(["input", "output", "totalTokens"] as const).some(key => acp.missing?.includes(key));
-    if (!this.handoffs && acpWhole) return finish(acp, reason, reconciliation, "agy-acp-terminal");
-    return finish(sumRows(tail), reason, reconciliation);
+    // Whichever figure is used, a turn that ended on such a call is marked as one.
+    const counted = !this.handoffs && acpWhole ? finish(acp, reason, reconciliation, "agy-acp-terminal")
+      : finish(sumRows(tail), reason, reconciliation);
+    return endedOnInternalCall ? { ...counted, endsOnCall: true } : counted;
   }
 }

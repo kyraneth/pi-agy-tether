@@ -32,6 +32,8 @@ export interface HandoffInvocation {
   piCallId: string;
   name: string;
   arguments: Record<string, unknown>;
+  /** When the MCP server received agy's call (ms since epoch): agy's per-call clock starts there. */
+  receivedAt: number;
   /** Answer the blocked MCP call. Safe once; later calls are ignored. */
   respond(result: HandoffResult): void;
 }
@@ -109,10 +111,14 @@ function handle(socket: Socket): void {
       done(errorResult("Tool not declared for this Pi session; tool not executed"));
       return;
     }
+    const now = Date.now();
+    const receivedAt = typeof message.receivedAt === "number" && Number.isFinite(message.receivedAt) && message.receivedAt <= now
+      ? message.receivedAt : now;
     binding.target.onHandoffCall({
       piCallId: randomUUID(),
       name,
       arguments: args,
+      receivedAt,
       respond: done,
     });
   });

@@ -7,7 +7,8 @@ import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, writeFile } f
 import { basename, extname, join, resolve } from "node:path";
 import { CliProcess } from "./cli-process.js";
 import { appDataDir, tetherHome } from "./data-dir.js";
-import { acpUsage, PROVIDER_ID, type AcpPromptResult } from "./event-bridge.js";
+import { PROVIDER_ID, type AcpPromptResult } from "./event-bridge.js";
+import type { RecordUsageObservation } from "./prompt-usage.js";
 import { CONVERSATION_ENTRY, conversationRecord } from "./conversation-record.js";
 import { runtimeDir } from "./runtime-dir.js";
 
@@ -101,7 +102,7 @@ async function verifiedOutput(sessionId: string, imageName: string, root: string
 }
 
 export async function generateImage(params: ImageParams, sessionId: string, modelId: string, signal?: AbortSignal,
-  onConversation?: (conversationId: string, agentVersion: string) => void) {
+  onConversation?: (conversationId: string, agentVersion: string) => void, recordUsage?: RecordUsageObservation) {
   let cli: CliProcess | undefined;
   let dispatched = false;
   try {
@@ -126,11 +127,12 @@ export async function generateImage(params: ImageParams, sessionId: string, mode
     };
     cli = await CliProcess.open({
       imageWorkspace: work, modelId, tools: [], signature: "image", handoffSocket: "", signal,
-      oneShot: true, nativeTool: TOOL, allowNativeArgs: argsMatch, onConversation,
+      oneShot: true, nativeTool: TOOL, allowNativeArgs: argsMatch, onConversation, recordUsageObservation: recordUsage,
       preflightProblem: text => classify(text)?.message,
       systemPrompt: "You are an image-tool adapter. When given generate_image arguments, make one generate_image call using the supplied Prompt, ImageName, ImagePaths and AspectRatio exactly. Do not use unlisted paths or any other tool. Do not call it again on failure. Then report briefly whether it succeeded.",
     });
     const live = cli;
+    live.holdUsageUntilRetired();
     let text = "";
     let nativeFailure = "";
     let callId: string | undefined;
@@ -171,7 +173,7 @@ export async function generateImage(params: ImageParams, sessionId: string, mode
       });
       if (signal?.aborted) { settle(); abort(); return; }
       try {
-        live.sendPrompt([{ type: "text", text: `Call generate_image with these arguments: ${JSON.stringify(args)}` }]);
+        live.sendPrompt([{ type: "text", text: `Call generate_image with these arguments: ${JSON.stringify(args)}` }], recordUsage);
         dispatched = true;
       } catch (error) { settle(); fail(error); }
       // The execution closes the one-shot connection even when the promise is rejected by an update.
@@ -186,9 +188,12 @@ export async function generateImage(params: ImageParams, sessionId: string, mode
     let output: Awaited<ReturnType<typeof verifiedOutput>>;
     try { output = await verifiedOutput(cli.sessionId, imageName, root); }
     catch { throw new ImageFailure("no_image", "agy reported success but no unique verified JPEG could be retained; no retry was sent."); }
+    signal?.throwIfAborted();
     const { path, bytes, width, height, mimeType } = output;
     const info = { path, mimeType, width, height, size: bytes.length, model: cli.modelId, imageModel: null };
-    return { info, image: { type: "image" as const, data: bytes.toString("base64"), mimeType }, usage: acpUsage(result.usage) };
+    // The successful tool result carries the prompt's usage once; any other end
+    // leaves the received terminal to be journaled when the session retires.
+    return { info, image: { type: "image" as const, data: bytes.toString("base64"), mimeType }, usage: cli.terminalUsage(result.usage) };
   } catch (error) {
     if (signal?.aborted) throw new ImageFailure("aborted", "Image request aborted; no retry was sent.");
     if (error instanceof ImageFailure) throw error;
@@ -196,11 +201,12 @@ export async function generateImage(params: ImageParams, sessionId: string, mode
       (dispatched ? new ImageFailure("ambiguous", "agy stopped without confirming the image result. It may have written a file; no retry was sent.")
         : new ImageFailure("transport", "Could not open the private agy image session; no image prompt was sent."));
   } finally {
+    cli?.releaseUsage();
     await cli?.retire(["image_tool_complete"]);
   }
 }
 
-export function registerImageTool(pi: ExtensionAPI): void {
+export function registerImageTool(pi: ExtensionAPI, usageRecorder?: (modelId: string) => RecordUsageObservation): void {
   pi.registerTool({
     name: "agy_generate_image",
     label: "agy image generation",
@@ -211,7 +217,8 @@ export function registerImageTool(pi: ExtensionAPI): void {
         const modelId = ctx.model?.provider === PROVIDER_ID ? ctx.model.id : DEFAULT_ORCHESTRATOR;
         const piSessionId = ctx.sessionManager.getSessionId();
         const { info, image, usage } = await generateImage(params, piSessionId, modelId, signal,
-          (conversationId, agyVersion) => pi.appendEntry(CONVERSATION_ENTRY, conversationRecord(piSessionId, conversationId, agyVersion)));
+          (conversationId, agyVersion) => pi.appendEntry(CONVERSATION_ENTRY, conversationRecord(piSessionId, conversationId, agyVersion)),
+          usageRecorder?.(modelId));
         const { present, missing: _missing, notes: _notes, confidence: _confidence, ...counts } = usage;
         return {
           content: [{ type: "text" as const, text: `${JSON.stringify(info)}\n${IMAGE_MODEL_UNVERIFIED}` }, image],

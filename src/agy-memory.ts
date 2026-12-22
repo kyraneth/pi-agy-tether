@@ -30,7 +30,9 @@ function guardConfig(raw = process.env[guardEnv]) {
   return { reserve: measuredReserveKiB, source: raw ? `${source}; invalid ${guardEnv} ignored` : source };
 }
 
-const format = (value: number | undefined) => value === undefined ? "unavailable" : `${value.toLocaleString("en-US")} KiB`;
+// No thousands separators: this text can reach Pi's error message, whose retry
+// rule would read e.g. "1,500,503 KiB" as an HTTP 503.
+const format = (value: number | undefined) => value === undefined ? "unavailable" : `${value} KiB`;
 
 export function memoryGuardDoctor(): string {
   if (process.platform !== "linux") return "Memory guard: unsupported (requires Linux /proc).";

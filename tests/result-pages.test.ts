@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { callState } from "./fixtures/cli-state.js";
 import { PAGE_BYTES, PAGE_TOOL, PAGE_TOOL_DEFINITION, ResultPages } from "../src/result-pages.js";
 import { agyTools, CliProcess } from "../src/cli-process.js";
 import { resultLossNotices } from "../src/degradations.js";
@@ -74,7 +75,7 @@ describe("page tool offer", () => {
 
   it("permits the page tool on the pi server and answers it without returning the turn to Pi", () => {
     const recorded: unknown[] = [];
-    const self: any = Object.assign(Object.create(CliProcess.prototype), {
+    const self: any = Object.assign(Object.create(CliProcess.prototype), callState(), {
       sessionId: "bound", input: { tools: [{ name: "read", inputSchema: {} }], onResultPage: (e: unknown) => recorded.push(e) }, promptInFlight: true,
       activeAcpCalls: new Map(), resultPages: new ResultPages(), proc: { exitCode: null, signalCode: null, killed: false }, retired: false,
     });
@@ -85,18 +86,18 @@ describe("page tool offer", () => {
     const handle = /"handle":"([0-9a-f]+)"/.exec(first)![1]!;
     // No Pi stream attached (Pi is running another tool): the read is still recorded.
     self.sink = undefined;
-    self.buffered = []; self.handoffs = [];
+    self.buffered = [];
     let answer: any;
     self.onHandoffCall({ piCallId: "p1", name: PAGE_TOOL, arguments: { handle, page: 2 }, respond: (r: unknown) => { answer = r; } });
-    expect(self.handoffs).toEqual([]);
+    expect(self.buffered).toEqual([]);
     expect(recorded).toEqual([{ event: "read", toolCallId: "call-1", tool: "read", bytes: 15_000, pages: 2, page: 2 }]);
     expect(answer.content[0].text).toMatch(/^y+\n\n\[read result page 2 of 2 .*End of result\.\]$/s);
   });
 
   it("serves pages only to the prompt that delivered them, and to nothing after the process exits", () => {
-    const self: any = Object.assign(Object.create(CliProcess.prototype), {
+    const self: any = Object.assign(Object.create(CliProcess.prototype), callState(), {
       sessionId: "bound", input: { tools: [{ name: "read", inputSchema: {} }] }, promptInFlight: true,
-      activeAcpCalls: new Map(), resultPages: new ResultPages(), retired: false, buffered: [], handoffs: [], pending: new Map(),
+      activeAcpCalls: new Map(), resultPages: new ResultPages(), retired: false,
     });
     Object.defineProperty(self, "alive", { value: true });
     const ask = () => {
@@ -119,7 +120,7 @@ describe("page tool offer", () => {
   });
 
   it("does not page when Pi itself owns the page tool's name", () => {
-    const self: any = Object.assign(Object.create(CliProcess.prototype), { input: { tools: [{ name: PAGE_TOOL, inputSchema: {} }] } });
+    const self: any = Object.assign(Object.create(CliProcess.prototype), callState(), { input: { tools: [{ name: PAGE_TOOL, inputSchema: {} }] } });
     expect(self.pageResult("read", "call-1", text("y".repeat(20_000)))).toBeUndefined();
   });
 });

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import extension from "../index.js";
 import { geminiDir } from "../src/data-dir.js";
 import { readSignInRecord } from "../src/cli-status.js";
+import { resolveCli } from "../src/process-manager.js";
 
 const AUTH_URL = "https://accounts.google.com/o/oauth2/auth?state=example";
 const FIXTURE_CODE = "synthetic-authorization-code";
@@ -76,7 +77,8 @@ async function register() {
 
 // The only terminal remedy that signs in the tether: the official login aimed at its own home.
 function expectTetherRemedy(text: string) {
-  expect(text).toContain(`agy acp --login --app-data-dir antigravity-cli --gemini-dir ${geminiDir()}`);
+  // The executable the tether itself runs, with its updater off as in every tether launch.
+  expect(text).toContain(`AGY_CLI_DISABLE_AUTO_UPDATE=true ${resolveCli()} acp --login --app-data-dir antigravity-cli --gemini-dir ${geminiDir()}`);
   expect(text).not.toMatch(/agy acp --login`/);
 }
 

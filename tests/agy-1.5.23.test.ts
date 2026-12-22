@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { resultLossNotices } from "../src/degradations.js";
 import { createEventBridge } from "../src/event-bridge.js";
 import { PromptUsage } from "../src/prompt-usage.js";
-import { planTurns, turnInputLimitFor } from "../src/turn-budget.js";
+import { assertWithinTurnLimit, planTurns, turnInputLimitFor } from "../src/turn-budget.js";
 import recording from "./fixtures/agy-1.5.23-usage.json";
 import { pbInference, pbTool } from "./fixtures/usage-witness.js";
 
@@ -121,7 +121,8 @@ describe("agy 1.5.23 single-turn input limit", () => {
     expect(turnInputLimitFor("1.5.23")).toEqual({ bytes: 192_000, observedVersion: "1.5.23" });
     expect(turnInputLimitFor("1.5.25")).toEqual({ bytes: 192_000, observedVersion: "1.5.12" });
     expect(planTurns({ messages: [user("b".repeat(190_193))], toolCount: 0, agentVersion: "1.5.23", first, later }).stagedTurns).toEqual([]);
-    expect(() => planTurns({ messages: [user("b".repeat(190_194))], toolCount: 0, agentVersion: "1.5.23", first, later }))
-      .toThrow(/192,001-byte.*192,000 bytes.*observed in agy 1\.5\.23\)/);
+    expect(planTurns({ messages: [user("b".repeat(190_194))], toolCount: 0, agentVersion: "1.5.23", first, later }).stagedTurns).toHaveLength(1);
+    expect(() => assertWithinTurnLimit([{ type: "text", text: "USER:" }, { type: "text", text: "b".repeat(190_194) }], first, "1.5.23"))
+      .toThrow(/192001-byte.*192000 bytes.*observed in agy 1\.5\.23\)/);
   });
 });

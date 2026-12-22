@@ -12,7 +12,7 @@ export function runtimeDir(): string {
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `agy tether runtime directory unavailable: ${detail}. Check TMPDIR and XDG_RUNTIME_DIR and the sandbox write grants.`,
+      `agy tether runtime directory unavailable: ${detail}. It must be outside the session TMPDIR: set PI_TETHER_RUNTIME_DIR (or XDG_RUNTIME_DIR) to a private directory this process may write, and check the sandbox write grants.`,
       { cause: error },
     );
   }

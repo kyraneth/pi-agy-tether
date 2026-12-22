@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   guardResultImages,
-  imageLimitFor, journalResultNotice, outgoingTextBytes, RESULT_NOTICE_ENTRY, resultLossNotices, undeliveredResult,
+  imageLimitFor, journalResultNotice, outgoingTextBytes, RESULT_NOTICE_ENTRY, resultLossNotices, transportDoctor, undeliveredResult,
 } from "../src/degradations.js";
 import { PAGE_BYTES, ResultPages } from "../src/result-pages.js";
 
@@ -33,7 +33,7 @@ describe("images in tool results", () => {
       "You have not seen it. Do not describe it or claim any visual inspection of it; say that you could not see it.]" }, label]);
     expect(notices).toEqual([{
       surface: "screen", tool: "read",
-      message: "agy 1.5.30 did not show the model read's 330,096-byte image (limit 10,240 bytes); the model was told it has not seen it. Pi kept the full result.",
+      message: "agy 1.5.30 cannot show the model read's 330,096-byte image (limit 10,240 bytes); agy's answer with that result leaves it out and says the model has not seen it. Pi kept the full result.",
       image: { bytes: 330_096, mimeType: "image/jpeg", agyVersion: "1.5.30", delivery: "withheld", limitBytes: 10_240, limitMeasuredOn: "1.5.30", limitVerified: true },
     }]);
   });
@@ -55,15 +55,19 @@ describe("images in tool results", () => {
     expect(notices).toHaveLength(39);
   });
 
-  it.each(["1.5.12", "1.6.0", "1.6.1", "2.0.0", "unknown"])("on %s removes over-cap images under the newest measured cap, and says whether that cap was measured on it", version => {
+  it.each(["1.5.12", "1.6.0", "1.6.1", "1.6.2", "2.0.0", "unknown"])("on %s removes over-cap images under the newest measured cap, and says whether that cap was measured on it", version => {
     const a = image(100), b = image(10_241);
     const { result, notices } = guardResultImages(version, "read", { content: [a, label, b] });
     expect(result.content.slice(1)).toEqual([a, label]);
     expect(text(result.content[0])).toMatch(/^\[Image not delivered: this tool result contained an image of 10,241 bytes, but agy shows the model only images of up to 10,240 bytes\. You have not seen it\./);
-    const measured = version === "1.6.0";
+    const measured = version === "1.6.0" || version === "1.6.1";
     expect(notices.map(n => n.image)).toEqual([{ bytes: 10_241, mimeType: "image/jpeg", agyVersion: version, delivery: "withheld",
-      limitBytes: 10_240, limitMeasuredOn: "1.6.0", limitVerified: measured }]);
-    expect(notices[0]!.message).toBe(`agy ${version} did not show the model read's 10,241-byte image (limit 10,240 bytes${measured ? "" : `, last measured on agy 1.6.0; unverified for ${version}`}); the model was told it has not seen it. Pi kept the full result.`);
+      limitBytes: 10_240, limitMeasuredOn: measured ? version : "1.6.1", limitVerified: measured }]);
+    expect(notices[0]!.message).toBe(`agy ${version} cannot show the model read's 10,241-byte image (limit 10,240 bytes${measured ? "" : `, last measured on agy 1.6.1; unverified for ${version}`}); agy's answer with that result leaves it out and says the model has not seen it. Pi kept the full result.`);
+  });
+
+  it("names every measured version in /agy-doctor's image line", () => {
+    expect(transportDoctor()).toContain("agy 1.5.30, 1.6.0 and 1.6.1 show the model images in tool results only up to 10,240 bytes; a larger image is removed");
   });
 
   it("inherits the newest measured cap by version order, not table order", () => {

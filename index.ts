@@ -9,24 +9,25 @@
 import { CONVERSATION_ENTRY, conversationRecord } from "./src/conversation-record.js";
 import { registerApiDispatch } from "pi-tether-core/register";
 import { registerTetherUsage } from "pi-tether-core/usage";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { streamViaAcp } from "./src/provider.js";
 import { agyFamilies, agyModels, setAgyCatalog } from "./src/cli-catalog.js";
 import { probeStartup, startupCatalog, writeCachedFamilies } from "./src/model-discovery.js";
 import { registerLoginCommand } from "./src/login-command.js";
 import { cliStatusLine, recordStatus, signInLines, writeSignInRecord } from "./src/cli-status.js";
-import { killAllProcesses, validateCliPresence } from "./src/process-manager.js";
+import { killAllProcesses, pinnedCliCheck, validateCliPresence } from "./src/process-manager.js";
 import { memoryGuardDoctor } from "./src/agy-memory.js";
 import { startHandoffBroker, stopHandoffBroker } from "./src/handoff-broker.js";
 import { cleanupRuntimeDir } from "./src/runtime-dir.js";
-import { checkpointLiveUsage, retireAllCliProcesses } from "./src/cli-process.js";
+import { checkpointLiveUsage, closeOpeningUsage, forgetPiSession, noteRunBoundary, noteToolFinished, noteToolStarted, retireAllCliProcesses, runSettled } from "./src/cli-process.js";
 import { rewriteOverflowMessage } from "./src/overflow.js";
 import { piContext } from "./src/pi-context.js";
 import type { ToolDefinition } from "./src/mcp-config.js";
 import { PROVIDER_ID } from "./src/event-bridge.js";
 import { errorCode, journalResultNotice, logTransportFact, strictTransport, transportDoctor, type ResultLossNotice } from "./src/degradations.js";
 import { RESULT_PAGE_ENTRY, type ResultPageEvent } from "./src/result-pages.js";
+import { PROMPT_TERMINAL_ENTRY, type RecordUsageObservation } from "./src/prompt-usage.js";
 import {
   NATIVE_SEARCH_ENTRY, NATIVE_SEARCH_NOTICE, NATIVE_SEARCH_NOTICE_ENTRY, nativeSearchEnabled, nativeSearchLabel,
   type NativeSearchQuery, type NativeSearchSurface,
@@ -70,6 +71,13 @@ export default async function (pi: ExtensionAPI) {
   let recordResultNotice: ((notice: ResultLossNotice) => void) | undefined;
   let recordResultPage: ((event: ResultPageEvent) => void) | undefined;
   let recordConversation: ((conversationId: string, agyVersion: string) => void) | undefined;
+  // Pi runs an extension's handlers in registration order, awaiting each.
+  // Core's usage recording stops journaling at session_shutdown, so the
+  // tether's own shutdown (retire agy, wait for its exit, journal the steps it
+  // wrote) is registered first and finishes while this session can still
+  // record them.
+  let onSessionShutdown: ((event: { type: string }, ctx: ExtensionContext) => Promise<void>) | undefined;
+  pi.on("session_shutdown", async (event: { type: string }, ctx) => { await onSessionShutdown?.(event, ctx); });
   const { captureStepRecorder } = registerTetherUsage(pi, PROVIDER_ID);
   let search: NativeSearchSurface | undefined;
   let refreshLoginCatalog: ((signal: AbortSignal) => Promise<string[]>) | undefined;
@@ -122,13 +130,13 @@ export default async function (pi: ExtensionAPI) {
   pi.registerCommand("agy-doctor", {
     description: "Show the agy home and sign-in, transport, memory guard and diagnostic log settings",
     handler: async (_args, ctx) => {
-      ctx.ui.notify(`${signInLines().join("\n")}\n${transportDoctor()}\n${memoryGuardDoctor()}`, "info");
+      ctx.ui.notify(`${signInLines().join("\n")}\n${await pinnedCliCheck()}\n${transportDoctor()}\n${memoryGuardDoctor()}`, "info");
     },
   });
 
   try {
-    const binary = validateCliPresence();
-    recordStatus({ binary });
+    const cli = validateCliPresence();
+    recordStatus({ binary: cli.path, binarySource: cli.source });
 
     // Pi needs the rows before it lists or resolves a model, and agy keeps no
     // catalog on disk, so the first start asks the build once and later starts
@@ -137,35 +145,58 @@ export default async function (pi: ExtensionAPI) {
     setAgyCatalog(startup.families);
     catalogAsked = true;
 
+    // One journal route for agy usage observations, shared by chat turns and the image tool.
+    const usageRecorder = (modelId: string): RecordUsageObservation => {
+      const recordStep = captureStepRecorder();
+      const model = { id: modelId };
+      return observation => {
+        const { conversationId, baselineIdx, phase, purpose, confidence, rows, acpContextTokens, acpTerminalUsage } = observation;
+        if (observation.unattached) {
+          // An ACP terminal no Pi message carries: its cumulative counters, kept as evidence, never summed with steps.
+          pi.appendEntry(PROMPT_TERMINAL_ENTRY, {
+            conversationId, purpose, model: model.id, acpTerminalUsage: acpTerminalUsage ?? null,
+            databaseReadable: observation.databaseReadable, agyVersion: confidence.agyVersion,
+            versionVerified: confidence.versionVerified, reason: confidence.reason,
+          });
+          return;
+        }
+        for (const { origin, ...row } of rows) {
+          const { input, output, cacheRead, cacheWrite } = row;
+          const totalTokens = input === null || output === null || cacheRead === null || cacheWrite === null
+            ? null : input + output + cacheRead + cacheWrite;
+          const receipt = recordStep({
+            ...row, model: model.id, totalTokens, basis: "agy-step-db", versionVerified: confidence.versionVerified,
+            reason: [confidence.reason, purpose === "staged" ? "hidden turn staging Pi's history" : purpose === "verify" ? "hidden marker turn checking agy loaded the tether's agent" : null, baselineIdx === null && purpose !== "between" ? "prompt baseline unreadable" : null,
+              origin?.stepIdx === row.idx && origin.conversationId === conversationId ? null : "step origin unconfirmed",
+              totalTokens === null ? "step counters undecodable" : null].filter(Boolean).join("; ") || null,
+            source: { conversationId }, unboundTurn: baselineIdx === null,
+            reconciliation: { phase, purpose, baselineIdx, origin, agyVersion: confidence.agyVersion, acpContextTokens,
+              ...(acpTerminalUsage ? { acpTerminalUsage } : {}), ...confidence.reconciliation },
+          });
+          // Core answers with a receipt instead of throwing. "rejected" wrote
+          // nothing: fail this row so a later observation records it.
+          // "unknown" may already be in Pi's journal (an append threw), so it is
+          // never written again; the uncertainty is logged instead.
+          if (receipt?.acceptance === "rejected")
+            throw Object.assign(new Error("Pi's journal refused this agy usage step"), { code: "STEP_REJECTED" });
+          if (receipt?.acceptance === "unknown")
+            logTransportFact(`Pi's journal may or may not have recorded agy usage step ${row.idx} (${phase}); it is not written again, so it is never duplicated.`, { repeat: true });
+        }
+      };
+    };
+
     const streamFn = (
       model: Parameters<typeof streamViaAcp>[0],
       context: Parameters<typeof streamViaAcp>[1],
       options?: Parameters<typeof streamViaAcp>[2],
     ) => {
-      const recordStep = captureStepRecorder();
       return streamViaAcp(model, context, {
         ...options,
         notify,
         recordResultNotice,
         recordResultPage,
         recordConversation,
-        recordUsageObservation(observation) {
-          const { conversationId, baselineIdx, phase, confidence, rows, acpContextTokens, acpTerminalUsage } = observation;
-          for (const { origin, ...row } of rows) {
-            const { input, output, cacheRead, cacheWrite } = row;
-            const totalTokens = input === null || output === null || cacheRead === null || cacheWrite === null
-              ? null : input + output + cacheRead + cacheWrite;
-            recordStep({
-              ...row, model: model.id, totalTokens, basis: "agy-step-db", versionVerified: confidence.versionVerified,
-              reason: [confidence.reason, baselineIdx === null ? "prompt baseline unreadable" : null,
-                origin?.stepIdx === row.idx && origin.conversationId === conversationId ? null : "step origin unconfirmed",
-                totalTokens === null ? "step counters undecodable" : null].filter(Boolean).join("; ") || null,
-              source: { conversationId }, unboundTurn: baselineIdx === null,
-              reconciliation: { phase, baselineIdx, origin, agyVersion: confidence.agyVersion, acpContextTokens,
-                ...(acpTerminalUsage ? { acpTerminalUsage } : {}), ...confidence.reconciliation },
-            });
-          }
-        },
+        recordUsageObservation: usageRecorder(model.id),
         search,
         prepareMcp: async (effectiveContext) => {
           const toolDefs: ToolDefinition[] = piContext(effectiveContext).tools.map(
@@ -234,7 +265,7 @@ export default async function (pi: ExtensionAPI) {
 
     if (process.env.PI_AGY_TETHER_IMAGE_TOOL === "1") {
       const { registerImageTool } = await import("./src/image-tool.js");
-      registerImageTool(pi);
+      registerImageTool(pi, usageRecorder);
     }
 
     pi.registerCommand("agy-cli", {
@@ -245,9 +276,12 @@ export default async function (pi: ExtensionAPI) {
       },
     });
 
-    pi.on("session_start", async () => {
+    pi.on("session_start", async (_event, ctx) => {
       await retireAllCliProcesses("session_start");
+      noteRunBoundary(ctx.sessionManager.getSessionId());
     });
+    // Pi's own evidence that a tool ran in the current run (retry decisions).
+    pi.on("tool_execution_start", (_event, ctx) => noteToolStarted(ctx.sessionManager.getSessionId()));
     const retire = async (event: { type: string }) => {
       await retireAllCliProcesses(event.type);
     };
@@ -256,12 +290,21 @@ export default async function (pi: ExtensionAPI) {
     // The changed request opens a fresh agy session; once Pi commits its
     // summary, discard all ACP state and import only the compacted projection.
     pi.on("session_compact", retire);
+    // Once Pi's run has fully settled (no retry, compaction or continuation
+    // follows), a prompt still waiting on one of its tool calls is never continued.
+    pi.on("agent_settled", (_event, ctx) => runSettled(ctx.sessionManager.getSessionId()));
+    // A call Pi finished is no longer described to agy as running.
+    pi.on("tool_execution_end", (event: { toolCallId: string }, ctx) => noteToolFinished(ctx.sessionManager.getSessionId(), event.toolCallId));
     pi.on("session_tree", retire);
-    pi.on("session_shutdown", async (event: { type: string }) => {
+    onSessionShutdown = async (event: { type: string }, ctx) => {
       await retire(event);
+      forgetPiSession(ctx.sessionManager.getSessionId());
       await killAllProcesses();
+      // Every agy has exited (its last database write is done): journal what
+      // an open still in progress received, while this Pi session is active.
+      closeOpeningUsage();
       await stopHandoffBroker();
-    });
+    };
   } catch (err) {
     notify(err instanceof Error ? err.message : String(err));
     console.error(`[pi-agy-tether] Failed to register provider:`, err);

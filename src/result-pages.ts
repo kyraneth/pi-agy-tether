@@ -29,9 +29,15 @@ export const PAGE_TOOL = "pi_tether_result_page";
 /** Pi journal entry for each paged result and each page agy reads; never content. */
 export const RESULT_PAGE_ENTRY = "pi-agy-tether:result-page";
 
-/** `toolCallId` is the Pi tool call whose retained result was paged. */
+/**
+ * `toolCallId` is the Pi tool call whose retained result was paged. `waiting`:
+ * agy was told the call is still running in Pi (bytes and pages are 0 until
+ * the result exists); `repeat`: the model called it again with identical
+ * arguments before reading that result, and was pointed to it instead of
+ * running it again.
+ */
 export interface ResultPageEvent {
-  event: "paged" | "read";
+  event: "paged" | "read" | "waiting" | "repeat";
   toolCallId: string;
   tool: string;
   bytes: number;
@@ -102,6 +108,28 @@ export interface PagedResult {
  */
 export class ResultPages {
   private readonly results = new Map<string, { tool: string; toolCallId: string; bytes: number; pages: string[]; isError: boolean }>();
+  /** Handles for calls still running in Pi: undefined until Pi's result arrives. */
+  private readonly awaited = new Map<string, { tool: string; toolCallId: string; result?: HandoffResult }>();
+
+  /** A handle for a call whose result Pi has not returned yet. */
+  reserve(tool: string, toolCallId: string): string {
+    const handle = randomBytes(6).toString("hex");
+    this.awaited.set(handle, { tool, toolCallId });
+    return handle;
+  }
+
+  /** Pi's result for a reserved handle: exactly what agy's call would have received. */
+  fulfil(handle: string, result: HandoffResult): void {
+    const entry = this.awaited.get(handle);
+    if (entry) entry.result = result;
+  }
+
+  /** Whether a reserved handle still waits for Pi. */
+  awaiting(args: Record<string, unknown>): { tool: string; toolCallId: string; handle: string } | undefined {
+    const handle = typeof args.handle === "string" ? args.handle : undefined;
+    const entry = handle ? this.awaited.get(handle) : undefined;
+    return entry && !entry.result ? { tool: entry.tool, toolCallId: entry.toolCallId, handle: handle! } : undefined;
+  }
 
   /** The result to hand agy: unchanged when it fits or cannot be paged. */
   page(tool: string, toolCallId: string, result: HandoffResult, keepOnFirstPage = 0): PagedResult | undefined {
@@ -127,6 +155,12 @@ export class ResultPages {
 
   /** Answer the page tool. */
   read(args: Record<string, unknown>): { result: HandoffResult; event?: ResultPageEvent } {
+    const awaited = typeof args.handle === "string" ? this.awaited.get(args.handle) : undefined;
+    if (awaited?.result) {
+      if (args.page !== 1)
+        return { result: { content: [{ type: "text", text: "This handle has page 1 only; any further pages are named in that page's note." }], isError: true } };
+      return { result: awaited.result, event: { event: "read", toolCallId: awaited.toolCallId, tool: awaited.tool, bytes: 0, pages: 1, page: 1 } };
+    }
     const entry = typeof args.handle === "string" ? this.results.get(args.handle) : undefined;
     const page = args.page;
     if (!entry) return { result: { content: [{ type: "text", text: "Unknown or expired result handle." }], isError: true } };
@@ -137,7 +171,9 @@ export class ResultPages {
     return { result, event: { event: "read", toolCallId: entry.toolCallId, tool: entry.tool, bytes: entry.bytes, pages: entry.pages.length, page } };
   }
 
+  /** Forget every handle: pages serve only the prompt that produced them. */
   clear(): void {
     this.results.clear();
+    this.awaited.clear();
   }
 }

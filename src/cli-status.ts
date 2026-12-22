@@ -11,6 +11,8 @@ import { geminiDir, tetherHome } from "./data-dir.js";
 
 export interface CliStatus {
   binary?: string;
+  /** Where the last launched agy came from (startup's resolution until then). `env`: PI_AGY_TETHER_CLI; `pinned`: agy-cli.json; `path`: PATH. */
+  binarySource?: "env" | "pinned" | "path";
   agentVersion?: string;
   agentName?: string;
   agentProof?: "marker" | "cached";
@@ -83,6 +85,8 @@ export function signInLines(s: CliStatus = cliStatus(), record = readSignInRecor
       : s.signedIn === false ? "agy reported authentication required; run /agy-login"
       : "not observed in this Pi process yet"}`,
     `plan reported by agy: ${s.plan ?? "not observed"}`,
+    // `agy usage` reads only ~/.gemini, never the tether's home, so the tether never runs it.
+    "allowance: unavailable (agy reports it only for ~/.gemini, not for this home)",
     `account agy reported at the last /agy-login: ${record
       ? `${record.account ?? "agy did not name an account"} (${record.at})`
       : "not recorded; run /agy-login to sign this home in"}`,
@@ -92,7 +96,7 @@ export function signInLines(s: CliStatus = cliStatus(), record = readSignInRecor
 /** One human-readable block for `agy-cli`. */
 export function cliStatusLine(s: CliStatus = cliStatus()): string {
   const lines = [
-    `binary: ${s.binary ?? "unknown"}`,
+    `binary (last launch, or startup until one): ${s.binary ?? "unknown"}${s.binarySource ? ` (${{ env: "from PI_AGY_TETHER_CLI", pinned: "pinned copy", path: "found on PATH" }[s.binarySource]})` : ""}`,
     `agy acp: ${s.agentVersion ?? "not observed in this Pi process yet"}`,
     `agent: ${s.agentName ?? "not observed"}${s.agentProof ? ` (${s.agentProof === "marker" ? "marker verified" : "cached proof"})` : ""}`,
     `offered models: ${s.offeredModels?.length ? s.offeredModels.join(", ") : "not observed"}`,

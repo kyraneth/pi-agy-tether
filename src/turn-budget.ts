@@ -54,7 +54,9 @@ export class TurnLimitError extends Error {}
 
 function assertFits(measured: ReturnType<typeof measureTurn>, limit: NonNullable<ReturnType<typeof turnInputLimitFor>>, version: string, reason?: string) {
   if (measured.totalBytes <= limit.bytes) return;
-  const n = (value: number) => value.toLocaleString("en-US");
+  // No thousands separators: Pi's retry rule would read a count such as
+  // "192,500" as an HTTP 500 and retry a deterministic refusal.
+  const n = (value: number) => String(value);
   const running = version === limit.observedVersion ? "" : `; running agy ${version}`;
   // Not a context-window overflow: asking Pi to auto-compact can loop here.
   throw new TurnLimitError(
@@ -116,14 +118,14 @@ function instructionsAt(prompt: string): number | undefined {
 }
 
 /** Take the largest useful slice, preferring serialized entries to lines to codepoints. */
-function cutPrefix(prefix: string, budget: number): number {
+function cutPrefix(prefix: string, budget: number, exact = false): number {
   let end = 0, used = 0;
   for (const cp of prefix) {
     used += bytes(cp);
     if (used > budget) break;
     end += cp.length;
   }
-  if (end === prefix.length || end === 0) return end;
+  if (exact || end === prefix.length || end === 0) return end;
   // Match against the full remainder so a boundary exactly at `end` counts.
   let boundary = 0;
   for (const match of prefix.matchAll(/\n\n(?=\[(?:User|Assistant|Assistant tool calls|Tool result)\]: )/g)) {
@@ -182,24 +184,96 @@ export function planTurns({ messages, toolCount, agentVersion, first, later }: {
     }
   }
 
-  if (messages.length <= 1) assertFits(single, limit, agentVersion, "a single message cannot be split across turns");
-  const groups = messages.map(m => replayPiMessages([m]));
-  const last = groups.length - 1;
+  // History is staged in whole entries. The message being sent may not fit
+  // one turn on its own (a large pasted file, say): its text is then carried
+  // across parts too, cut to fit the part actually being filled, and the
+  // final part keeps its end. An image is never split. The same packing is
+  // tried keeping the message whole, then cutting it at entry, paragraph or
+  // line boundaries, then at exact code points; only the last can refuse.
+  const earlier = messages.slice(0, -1).map(m => replayPiMessages([m]));
+  // An empty text block carries nothing: dropping it keeps the message exact.
+  const lastBlocks = replayPiMessages(messages.slice(-1)).filter(b => b.type !== "text" || b.text);
+  const lastName = `message ${messages.length}/${messages.length}`;
+  // The final part always carries the message's last block, and of a text block its last code point.
+  const lastBlock = lastBlocks.at(-1);
+  const reserve = lastBlock?.type === "text" ? [...lastBlock.text].at(-1)?.length ?? 0 : 0;
+  const bytesLimit = limit.bytes;
+  const modes = [{ split: false, exact: false }, { split: true, exact: false }, { split: true, exact: true }];
+  for (const [m, mode] of modes.entries()) {
+    try {
+      return pack(mode);
+    } catch (error) {
+      // Only an expected refusal moves on to the next way; anything else is a fault.
+      if (m === modes.length - 1 || !(error instanceof TurnLimitError || error instanceof PackRefused)) throw error;
+    }
+  }
+  throw new Error("unreachable");
+
+  function pack({ split, exact }: { split: boolean; exact: boolean }): TurnPlan {
   for (let total = 2; ; total++) {
     const stagedTurns: PromptBlock[][] = [];
-    let offset = 0;
-    for (let index = 1; index < total && offset < last; index++) {
+    let group = 0, block = 0, offset = 0, splitMessage = false;
+    const rest = (): PromptBlock[] => [
+      ...earlier.slice(group).flat(),
+      ...lastBlocks.slice(block).map((b, i) => i === 0 && offset && b.type === "text" ? text(b.text.slice(offset)) : b),
+    ];
+    for (let index = 1; index < total; index++) {
       const assembly = index === 1 ? first : later;
       const frame = (blocks: PromptBlock[]) => framed(blocks, index, total);
-      const reason = `message ${offset + 1}/${groups.length} alone exceeds one turn`;
-      check(frame(groups[offset]), assembly, reason);
-      const chunk = [...groups[offset++]];
-      while (offset < last && fits(frame([...chunk, ...groups[offset]]), assembly))
-        chunk.push(...groups[offset++]);
-      stagedTurns.push(frame(chunk));
-      const final = framed(groups.slice(offset).flat(), total, total);
-      if (index === total - 1 && fits(final, later)) return { stagedTurns, finalTurn: final };
+      check(frame([]), assembly, `the framing of context part ${index}/${total} alone exceeds one turn`);
+      const chunk: PromptBlock[] = [];
+      let full = false;
+      while (!full && group < earlier.length) {
+        if (!fits(frame([...chunk, ...earlier[group]]), assembly)) { full = true; break; }
+        chunk.push(...earlier[group++]);
+      }
+      while (split && !full && group === earlier.length && block < lastBlocks.length) {
+        const current = lastBlocks[block]!;
+        const isLast = block === lastBlocks.length - 1;
+        if (current.type !== "text") {
+          if (isLast || !fits(frame([...chunk, current]), assembly)) { full = true; break; }
+          chunk.push(current); block++; continue;
+        }
+        const available = current.text.slice(offset, isLast ? current.text.length - reserve : undefined);
+        if (!available) { full = true; break; }
+        const room = bytesLimit - measureTurn(frame([...chunk, text("")]), assembly).totalBytes;
+        const cut = room > 0 ? cutPrefix(available, room, exact) : 0;
+        if (!cut) { full = true; break; }
+        chunk.push(text(available.slice(0, cut)));
+        splitMessage = true;
+        if (offset + cut === current.text.length) { block++; offset = 0; }
+        else { offset += cut; full = cut < available.length || isLast; }
+      }
+      // The first part carries a preface later parts do not: it alone may hold nothing.
+      if (!chunk.length && !(index === 1 && first !== later)) {
+        // A later part that can place nothing never will: the next entry, image
+        // or code point does not fit an empty part. Refuse; nothing was sent.
+        const next = group < earlier.length ? `message ${group + 1}/${messages.length}` : `${lastName}'s ${lastBlocks[block]?.type === "text" ? "text" : "image"}`;
+        const unit = group < earlier.length ? earlier[group]!
+          : lastBlocks[block]?.type === "text" ? [text([...(lastBlocks[block] as { text: string }).text.slice(offset)][0] ?? "")] : [lastBlocks[block]!];
+        check(frame(unit), assembly, `${next} alone exceeds one turn`);
+        throw new PackRefused(`pi-agy-tether refused to send: ${next} cannot be placed in context part ${index}/${total}; nothing was sent.`);
+      }
+      stagedTurns.push(frame(chunk.length ? chunk : [text("")]));
+      if (index === total - 1) {
+        const final = splitMessage ? framedContinuation(rest(), total) : framed(rest(), total, total);
+        if (fits(final, later)) return { stagedTurns, finalTurn: final };
+        // Everything but the message's end is staged: its own final part cannot fit.
+        if (group === earlier.length && block === lastBlocks.length - 1 && (lastBlock?.type !== "text" || offset === lastBlock.text.length - reserve))
+          check(final, later, `${lastName}'s end alone exceeds one turn`);
+      }
     }
-    check(framed(groups[last], total, total), later, `message ${last + 1}/${groups.length} alone exceeds one turn`);
   }
+  }
+}
+
+/** A packing that cannot place the next entry, image or code point in a part. */
+class PackRefused extends Error {}
+
+/** The final part when the message itself was split: the model joins every part, this one included, and answers that. */
+function framedContinuation(blocks: PromptBlock[], total: number): PromptBlock[] {
+  return [
+    text(`[Pi tether context part ${total}/${total} (final). Your message was split across these ${total} parts. Join the content of all ${total} parts in order, including the content below, leaving out these bracketed part markers and your OK replies, and respond to the joined message as a whole.]\n`),
+    ...blocks,
+  ];
 }

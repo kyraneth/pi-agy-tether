@@ -142,20 +142,21 @@ describe("tether home", () => {
     }
   });
 
-  it("names the unwritable runtime directory when no runtime location exists", () => {
-    const roTmp = mkdtempSync(join(tmpdir(), "pat-notmp-"));
-    tempDirs.push(roTmp);
-    chmodSync(roTmp, 0o500);
-    const savedTmp = process.env.TMPDIR;
-    process.env.TMPDIR = roTmp;
+  it("names an unusable PI_TETHER_RUNTIME_DIR and how to fix it", () => {
+    const roRun = mkdtempSync(join(tmpdir(), "pat-norun-"));
+    tempDirs.push(roRun);
+    chmodSync(roRun, 0o500);
+    const saved = process.env.PI_TETHER_RUNTIME_DIR;
+    process.env.PI_TETHER_RUNTIME_DIR = roRun;
     resetRuntimeDirForTests();
     try {
-      expect(() => sessionDir("sess-none")).toThrow(roTmp);
+      expect(() => sessionDir("sess-none")).toThrow(roRun);
+      expect(() => sessionDir("sess-none")).toThrow(/set PI_TETHER_RUNTIME_DIR \(or XDG_RUNTIME_DIR\)/);
       // The agy home does not depend on the runtime directory.
       expect(geminiDir()).toBe(join(tetherHome(), "agy-home"));
     } finally {
-      if (savedTmp === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = savedTmp;
+      if (saved === undefined) delete process.env.PI_TETHER_RUNTIME_DIR;
+      else process.env.PI_TETHER_RUNTIME_DIR = saved;
       resetRuntimeDirForTests();
     }
   });

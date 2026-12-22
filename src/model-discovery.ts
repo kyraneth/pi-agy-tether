@@ -96,7 +96,8 @@ export async function probeStartup(catalog: boolean, signal?: AbortSignal): Prom
   let proc: ReturnType<typeof spawnAcpProbe> | undefined;
   let client: AcpClient | undefined;
   let image: boolean | undefined;
-  const abort = () => { if (proc) void stopProcess(proc); };
+  // Aborting settles the probe's own request at once, whatever the process does next.
+  const abort = () => { client?.dispose("agy probe aborted"); if (proc) void stopProcess(proc); };
   try {
     // Only session/new needs authentication, from the tether's own agy home.
     signal?.throwIfAborted();
@@ -124,7 +125,17 @@ export async function probeStartup(catalog: boolean, signal?: AbortSignal): Prom
   } finally {
     signal?.removeEventListener("abort", abort);
     client?.dispose();
-    if (proc) await stopProcess(proc);
+    // Aborted, now or while stopping: return then; stopping agy (SIGKILL if
+    // SIGTERM is ignored) goes on registered.
+    if (proc) {
+      const stopping = stopProcess(proc);
+      if (signal && !signal.aborted) {
+        let onAbort!: () => void;
+        const aborted = new Promise<void>(resolve => { onAbort = resolve; signal.addEventListener("abort", onAbort, { once: true }); });
+        await Promise.race([stopping, aborted]);
+        signal.removeEventListener("abort", onAbort);
+      } else if (!signal) await stopping;
+    }
   }
 }
 

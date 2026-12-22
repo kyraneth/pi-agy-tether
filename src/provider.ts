@@ -10,11 +10,15 @@ import { requestSignature, matchesPrefix } from "pi-tether-core/request";
  */
 
 import {
+  type AssistantMessage,
   type AssistantMessageEventStream,
   createAssistantMessageEventStream,
+  isContextOverflow,
+  isRetryableAssistantError,
   type Model,
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
+import { isOverflowError, OVERFLOW_PREFIX } from "./overflow.js";
 import {
   piContext as normalizePiContext,
   historyHash,
@@ -23,7 +27,14 @@ import {
   CliProcess,
   getCliLifecycleRevision,
   parkCliProcess,
+  reservedToolNames,
   takeParkedCliProcess,
+  settleEndedRun,
+  toolStartedThisRun,
+  outstandingDisclosed,
+  outstandingFor,
+  type OutstandingCall,
+  isParked,
   type EpisodeSink,
 } from "./cli-process.js";
 import { assertImageSupport } from "./cli-catalog.js";
@@ -34,7 +45,7 @@ import type { ToolDefinition } from "./mcp-config.js";
 import type { HandoffResult } from "./handoff-broker.js";
 import {
   EMPTY_CATALOG_FACT, GENERATION_CONTROLS_FACT, RESULT_FRAMING_FACT, TOOL_CATALOG_FACT,
-  guardResultImages, logTransportFact, outgoingTextBytes, resultLossNotices, strictTransport, undeliveredResult, transportNotice, type ResultLossNotice,
+  errorCode, guardResultImages, logTransportFact, outgoingTextBytes, resultLossNotices, strictTransport, undeliveredResult, transportNotice, type ResultLossNotice,
 } from "./degradations.js";
 import { PAGE_BYTES, type ResultPageEvent } from "./result-pages.js";
 import { TurnLimitError, type TurnPlan } from "./turn-budget.js";
@@ -106,7 +117,24 @@ function isUnsentPiFailure(message: any): boolean {
   );
 }
 
+/**
+ * Whether Pi may have run a tool for the request now being answered: a tool
+ * call or result after your last message; or your own message (steering)
+ * right after results answering the last reply's tool calls, unless Pi's run
+ * settled after those results (then your message starts new work).
+ */
 function currentTurnMayHaveRunTool(messages: readonly any[]): boolean {
+  let end = messages.length;
+  while (end > 0 && messages[end - 1]?.role === "user") end--;
+  if (end < messages.length) {
+    if (messages[end - 1]?.role !== "toolResult") return false;
+    let reply = end - 1;
+    while (reply >= 0 && messages[reply]?.role === "toolResult") reply--;
+    const calls = new Set((Array.isArray(messages[reply]?.content) ? messages[reply].content : [])
+      .filter((block: any) => block?.type === "toolCall").map((block: any) => String(block.id)));
+    return messages[reply]?.role === "assistant" &&
+      messages.slice(reply + 1, end).some(m => calls.has(String(m?.toolCallId)));
+  }
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m?.role === "user") return false;
@@ -204,23 +232,53 @@ export function streamViaAcp(
   const lifecycleRevision = getCliLifecycleRevision();
   const invalidated = () => lifecycleRevision !== getCliLifecycleRevision();
   const strict = strictTransport();
-  const notice = (message: string, once?: string) =>
-    transportNotice(options?.sessionId, options?.notify, message, once);
+  // Disclosure is best-effort: a failing host callback must never stop an episode from ending.
+  const notice = (message: string, once?: string) => {
+    try {
+      transportNotice(options?.sessionId, options?.notify, message, once);
+    } catch (error) {
+      logTransportFact(`A Pi notice could not be shown (${errorCode(error)}).`, { repeat: true });
+    }
+  };
+  /**
+   * Pi retries a transient-looking error by its errorMessage text. After a
+   * tool may have run, such a message goes to a pi-agy-tether notice and is
+   * kept out of that field. (A context overflow is not this rule: Pi may
+   * compact and continue, re-sending its history, never re-running a tool.)
+   */
+  const notRetried = (message: string): string => {
+    const failure = { stopReason: "error", errorMessage: message } as AssistantMessage;
+    // Pi recognises an overflow before retrying, and compacts instead: keep it,
+    // also when the tether's own normalization makes it one Pi recognises.
+    // Pi's classifier decides, on the text Pi will see (a rate limit that
+    // merely looks like an overflow stays out of this field).
+    const seen = isOverflowError(message) ? { ...failure, errorMessage: `${OVERFLOW_PREFIX}: ${message}` } : failure;
+    if (!toolRan() || isContextOverflow(seen, model.contextWindow ?? 0) ||
+      !isRetryableAssistantError(seen)) return message;
+    disclose(`agy: ${message}`);
+    return "agy's turn failed while Pi ran its tools; agy's message is kept out of this field, in a pi-agy-tether notice, so Pi does not retry. Pi kept the tool results.";
+  };
+  /** A session fact Pi's journal keeps as well as shows: why agy restarted, or what agy said when it failed. */
+  const disclose = (message: string, tool?: string, toolCallIds?: string[]) => {
+    notice(message);
+    try {
+      options?.recordResultNotice?.({ surface: "screen", message, ...(tool ? { tool } : {}), ...(toolCallIds?.length ? { toolCallIds } : {}) });
+    } catch (error) {
+      logTransportFact(`A Pi journal notice could not be recorded (${errorCode(error)}).`, { repeat: true });
+    }
+  };
 
-  // Preserve evidence of a dispatched tool even if a payload hook removes it.
+  // Preserve evidence of a dispatched tool even if a payload hook removes it;
+  // decided before any hook or setup can fail.
+  // Pi's own events decide whether a tool ran in this run; only a caller
+  // without them (no registered extension) falls back to reading history.
   let mayHaveRunTool = currentTurnMayHaveRunTool(context.messages);
-  function vendorErrorMessage(failure: VendorPromptFailure): string {
-    // Pi classifies retries by errorMessage text. Keep the vendor's exact
-    // message on screen/log, not in the retry-classified field after a tool.
-    if (failure.notice.code !== 503 || !mayHaveRunTool) return failure.message;
-    notice(failure.message);
-    return "agy: UNAVAILABLE. Pi tools may already have run; this turn was not retried.";
-  }
-
+  const toolRan = () => (options?.sessionId ? toolStartedThisRun(options.sessionId) : undefined) ?? mayHaveRunTool;
+  // Every error leaving for Pi passes here or endWithError: one retry boundary.
   function failPiRequest(error: string, reason: "error" | "aborted" = "error", failure?: VendorPromptFailure) {
     const output = emptyMessage(model);
     if (failure) failure.annotate(output);
-    endStreamWithError(stream, output, error, reason);
+    endStreamWithError(stream, output, reason === "error" ? notRetried(error) : error, reason);
   }
 
   debug("call", { aborted: options?.signal?.aborted, sessionId: options?.sessionId });
@@ -229,34 +287,24 @@ export function streamViaAcp(
     return stream;
   }
 
-  async function refuseBeforePrompt(message: string, reason: string): Promise<never> {
-    const session = options?.sessionId;
-    const parked = session ? takeParkedCliProcess(session) : undefined;
-    if (parked?.hasPendingHandoffs) {
-      parked.cancel();
-      await parked.retire([reason]);
-    } else if (parked && session) {
-      parkCliProcess(session, parked, reason);
-    }
-    throw new Error(message);
-  }
+  // The parked process this request took, if any: until an episode attaches
+  // it, it is re-parked or retired, this request owns it, and a failure
+  // settles exactly this instance (never whatever the session parks next).
+  let taken: CliProcess | undefined;
+  let tookParked = false;
 
   async function runOnce(): Promise<void> {
     const nativeSearch = nativeSearchEnabled();
-    if (strict && nativeSearch) await refuseBeforePrompt(
-      "PI_AGY_TETHER_STRICT refuses agy native search. Unset PI_AGY_TETHER_NATIVE_SEARCH; no prompt was sent.",
-      "strict_native_search",
-    );
+    if (strict && nativeSearch) throw new Error(
+      "PI_AGY_TETHER_STRICT refuses agy native search. Unset PI_AGY_TETHER_NATIVE_SEARCH; no prompt was sent.");
     // Model defaults live on the model. An explicit zero is still a control.
     const controls = ["temperature", "maxTokens", "toolChoice"] as const;
     const explicit = controls.filter(key => options?.[key] !== undefined);
     if (!strict) logTransportFact(GENERATION_CONTROLS_FACT);
     if (explicit.length) {
       const names = explicit.join(", ");
-      if (strict) await refuseBeforePrompt(
-        `agy cannot honor explicit generation controls: ${names}. No prompt was sent for this request. Remove the controls or use a provider that honors them.`,
-        "unsupported_generation_controls",
-      );
+      if (strict) throw new Error(
+        `agy cannot honor explicit generation controls: ${names}. No prompt was sent for this request. Remove the controls or use a provider that honors them.`);
       // Only fields supplied in this request change the user's result.
       notice(`agy ignored explicit generation controls: ${names}.`, "generation-controls");
     }
@@ -289,10 +337,8 @@ export function streamViaAcp(
     const { changes, preface } = splitRefusedPrompt(systemPrompt);
     if (changes.length) {
       const detail = changes.join(" and ");
-      if (strict) await refuseBeforePrompt(
-        `agy cannot preserve the Pi system role without the gateway workaround: ${detail}. No prompt was sent. Use a provider that can preserve the system instruction.`,
-        "system_role_changed",
-      );
+      if (strict) throw new Error(
+        `agy cannot preserve the Pi system role without the gateway workaround: ${detail}. No prompt was sent. Use a provider that can preserve the system instruction.`);
       logTransportFact(preface.length
         ? `agy moved Pi system lines to the first user prompt: ${detail}.`
         : `agy changed the Pi system prompt: ${detail}.`);
@@ -306,11 +352,23 @@ export function streamViaAcp(
       : { tools: [] as readonly ToolDefinition[], handoffSocket: "" };
     const tools = mcp.tools;
     const handoffSocket = mcp.handoffSocket;
+    const reserved = reservedToolNames(tools);
+    if (reserved) {
+      // A session parked mid-call cannot continue under this catalog: settle it, never leave its calls waiting.
+      const parked = piSessionId ? takeParkedCliProcess(piSessionId) : undefined;
+      if (parked) await parked.retire(["reserved_tool_name"]);
+      failPiRequest(reserved);
+      return;
+    }
     if (tools.length > 0 && !handoffSocket) {
       failPiRequest("agy tether has no handoff broker socket; Pi tools cannot be proxied");
       return;
     }
     const messages = prepared.messages as any[];
+    // Every later step replays this history (prefix match, handoff, Pi's
+    // checkpoint): a malformed message fails here, before any parked prompt is
+    // taken or any result, terminal or tool call is handed on.
+    historyHash(messages);
     mayHaveRunTool ||= currentTurnMayHaveRunTool(messages);
     const stale = cliSessionIsStale(messages);
     let delta = deltaMessages(messages);
@@ -326,16 +384,41 @@ export function streamViaAcp(
     // ---- 1. Reuse the session's parked connection when this call continues it
     let mode: "spawn" | "turn" | "handoff" = "spawn";
     let cli = piSessionId ? takeParkedCliProcess(piSessionId) : undefined;
+    tookParked = piSessionId !== undefined;
+    // Calls agy's turn ended without, or stopped while pending: a connection
+    // with a Pi session keeps them itself when retired (once, at retirement);
+    // without one, this request carries them to its own restart notice.
+    const unkept: OutstandingCall[] = [];
+    const keep = (retired: CliProcess) => {
+      if (!piSessionId) unkept.push(...retired.outstandingCalls);
+    };
+    taken = cli;
+    // Results the model never read, which only this restart's history can carry.
+    let carried: string | undefined;
+    // A fresh session must replay Pi's history; whichever check refuses it
+    // (the early per-entry check or the full planner), say what does not fit
+    // and how to go on.
+    const restartRefusal = (error: unknown): unknown => error instanceof TurnLimitError
+      ? new TurnLimitError(`${error.message} ${carried
+        ? `agy's turn ended before the model read the result of ${carried}, so agy's session must restart from Pi's history, and that history does not fit. Pi kept the result. To continue, run /compact, or use /tree to continue from before that result.`
+        : "agy's session must restart from Pi's history, and that history does not fit. Pi kept it. To continue, run /compact, or use /tree to continue from an earlier point."}`)
+      : error;
     const guardRestart = !!cli?.memoryRetirement;
     if (cli?.memoryRetirement) {
       await cli.retire(["memory_guard"]);
+      keep(cli);
       cli = undefined;
     }
     if (cli) {
       if (!cli.alive && delta.some(m => m?.role === "toolResult")) {
         // The parked child already reported its own signal event on screen.
-        const detail = "agy exited before answering";
+        const detail = cli.failure !== undefined
+          ? `agy's turn failed while Pi ran its tools (${cli.failure}), then agy exited`
+          : "agy exited before answering";
         await cli.retire(["exit_during_handoff"]);
+        keep(cli);
+        // Pi ran tools for this turn, whatever the newest message is.
+        mayHaveRunTool = true;
         throw new Error(`${detail}. Pi retained the tool results; no tools were retried.`);
       }
       const checkpoint = cli.piHistory;
@@ -344,24 +427,44 @@ export function streamViaAcp(
         if (checkpoint) delta = messages.slice(checkpoint.length).filter((m) => !isUnsentPiFailure(m));
         const toolResults = delta.filter((m) => m?.role === "toolResult");
         const users = delta.filter((m) => m?.role === "user");
-        if (cli.turnInFlight) {
-          const ids = toolResults.map((m) => String(m.toolCallId ?? ""));
-          if (delta.every((m) => m?.role === "toolResult") && cli.canContinueHandoff(ids))
+        const resultIds = toolResults.map((m) => String(m.toolCallId ?? ""));
+        if (cli.failure !== undefined) {
+          // A prompt that failed while Pi ran its tools: only the results of
+          // those very calls continue into that failure; anything else starts
+          // afresh, with the failure disclosed rather than attached to it.
+          if (delta.every((m) => m?.role === "toolResult") && new Set(resultIds).size === resultIds.length &&
+              resultIds.length === cli.failedCalls.size && resultIds.every(id => cli!.failedCalls.has(id)))
             mode = "handoff";
+        }
+        // A call agy was told is still running can outlast agy's turn.
+        else if (cli.turnInFlight || cli.hasWaitingCalls) {
+          if (delta.every((m) => m?.role === "toolResult") && cli.canContinueHandoff(resultIds))
+            mode = "handoff";
+        } else if (cli.unreadResults.size) {
+          // The model ended its turn without reading these results; Pi holds
+          // them, and only Pi's history can give them to it now.
         } else if (delta.every((m) => m?.role === "user") && users.length > 0) {
           mode = "turn";
         }
       }
       if (mode === "spawn") {
-        await cli.retire(
-          retireReasons({
+        // Whatever ends this session, say what the restart leaves behind.
+        if (cli.failure !== undefined)
+          disclose(`agy's previous turn failed while Pi ran its tools (${cli.failure}); a fresh agy session would start from the history Pi sends with this message.`);
+        const retiring = cli;
+        await cli.retire([
+          ...(cli.failure !== undefined ? ["prompt_failed"] : []),
+          ...(cli.unreadResults.size ? ["unread_result"] : []),
+          ...(cli.owedResults.size ? ["owed_result"] : []),
+          ...retireReasons({
             stale,
             historyMatches,
             previous: cli.signature,
             next: signature,
             turnActive: cli.turnInFlight,
           }),
-        );
+        ]);
+        keep(retiring);
         cli = undefined;
       }
     }
@@ -381,7 +484,7 @@ export function streamViaAcp(
     if (unboundResults) {
       if (strict) throw new Error("agy cannot verify intact tool-result delivery without the matching blocked call. Pi retained the results; no tools were retried.");
       if (!guardRestart)
-        notice("agy lost the matching blocked call; returning Pi tool results as history text, not native tool responses. Pi retained the results.");
+        notice("agy lost the matching blocked call; returning Pi tool results as part of the history sent to a fresh session, not native tool responses. Pi retained the results.");
     }
 
     // Reject known text-only input before a recipe proof or warm config readback.
@@ -393,6 +496,34 @@ export function streamViaAcp(
         if (cli && piSessionId) parkCliProcess(piSessionId, cli, "image_input_refused");
         throw error;
       }
+    }
+
+    // agy's turn ended without these calls' results; what the new session
+    // will carry is whatever this message's history holds for each call.
+    const outstanding = mode === "spawn" ? [...(piSessionId ? outstandingFor(piSessionId) : []), ...unkept] : [];
+    if (outstanding.length) {
+      const names = (tools: string[]) => [...new Set(tools)].join(", ");
+      const present = new Set(messages.filter(m => m?.role === "toolResult").map(m => String(m.toolCallId ?? "")));
+      const inHistory = outstanding.filter(([id]) => present.has(id));
+      const absent = outstanding.filter(([id]) => !present.has(id));
+      // Each call by tool and Pi's call id: two calls of one tool must stay distinguishable.
+      const calls = (list: OutstandingCall[]) => list.map(([id, tool]) => `${tool} (call ${id})`).join(", ");
+      const ids = (list: OutstandingCall[]) => list.map(([id]) => id);
+      const tools = (list: OutstandingCall[]) => names(list.map(([, tool]) => tool));
+      // `ended`: agy's turn finished without reading these; `stopped`: the turn
+      // was cancelled, retired or exited while they were pending.
+      for (const how of ["ended", "stopped"] as const) {
+        const held = inHistory.filter(call => call[2] === how);
+        const missing = absent.filter(call => call[2] === how);
+        const turn = how === "ended" ? "agy's turn ended" : "agy's turn was stopped";
+        if (held.length) {
+          carried = [carried, calls(held)].filter(Boolean).join(", ");
+          disclose(`${turn} before the model read the result of ${calls(held)}; the history Pi sends with this message includes that result, and a new agy session would start from it. Pi kept each result; no tool was run again.`, tools(held), ids(held));
+        }
+        if (missing.length)
+          disclose(`${turn} without the result of ${calls(missing)}, and the history Pi sends with this message has none for that call; a new agy session would start from that history as it is.`, tools(missing), ids(missing));
+      }
+      if (piSessionId) outstandingDisclosed(piSessionId);
     }
 
     // ---- 2. Or open a fresh ACP session that imports Pi's full history
@@ -414,10 +545,12 @@ export function streamViaAcp(
         signal: options?.signal,
         onProcessEvent: (message) => notice(message),
         onConversation: options?.recordConversation,
+        recordUsageObservation: options?.recordUsageObservation,
         onResultPage: options?.recordResultPage,
+        piSessionId,
         replayMessages: messages,
         ...(nativeSearch ? { nativeTool: "search_web", allowNativeArgs: allowSearchArgs, onNativeSearch: options?.search?.record } : {}),
-      });
+      }).catch((error: unknown) => { throw restartRefusal(error); });
       if (invalidated() || options?.signal?.aborted) {
         await cli.retire(["abort"]);
         failPiRequest("Request aborted or invalidated by agy lifecycle", "aborted");
@@ -429,12 +562,25 @@ export function streamViaAcp(
     const live = cli;
     let plan: TurnPlan | undefined;
     if (mode !== "handoff") {
-      if (mode === "turn") {
+      if (mode === "turn" && !options?.signal?.aborted) {
+        // This request owns its abort while agy reads back model and effort.
+        const signal = options?.signal;
+        let onAbort: (() => void) | undefined;
+        const abortedWait = new Promise<"aborted">(resolve => {
+          onAbort = () => resolve("aborted");
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+        const readback = live.ensureConfigured(options?.reasoning);
+        readback.catch(() => {});
         try {
-          await live.ensureConfigured(options?.reasoning);
+          await Promise.race([readback, abortedWait]);
         } catch (error) {
-          await live.retire(["config_readback"]);
-          throw error;
+          if (!signal?.aborted) {
+            await live.retire(["config_readback"]);
+            throw error;
+          }
+        } finally {
+          if (onAbort) signal?.removeEventListener("abort", onAbort);
         }
       }
       if (invalidated() || options?.signal?.aborted) {
@@ -448,11 +594,11 @@ export function streamViaAcp(
         if (error instanceof TurnLimitError && mode === "turn" && piSessionId)
           parkCliProcess(piSessionId, live, "turn_limit_exceeded");
         else await live.retire(["turn_limit_exceeded"]);
-        throw error;
+        throw mode === "spawn" ? restartRefusal(error) : error;
       }
       try {
         for (const staged of plan.stagedTurns) {
-          await live.sendStagedPrompt(staged, options?.signal);
+          await live.sendStagedPrompt(staged, options?.signal, options?.recordUsageObservation);
           if (invalidated()) throw new Error("Staged context was invalidated by agy lifecycle");
         }
       } catch (error) {
@@ -483,6 +629,7 @@ export function streamViaAcp(
       includeMarker = true,
     ) {
       if (finished) return;
+      if (reason === "error") message = notRetried(message);
       bridge.finalizeBlocks();
       discloseDenials();
       const output = bridge.getOutput();
@@ -530,7 +677,8 @@ export function streamViaAcp(
       stream.end();
       finishEpisode();
       if (retirement) void live.retire(retirement);
-      else if (piSessionId) parkCliProcess(piSessionId, live, "idle");
+      // Parked mid-prompt for a Pi tool call: aborting that Pi run cancels this prompt.
+      else if (piSessionId) parkCliProcess(piSessionId, live, "idle", reason === "toolUse" ? options?.signal : undefined);
       else void live.retire(["noPiSession"]);
     }
 
@@ -550,7 +698,7 @@ export function streamViaAcp(
         if (!aborted && failure) {
           bridge.applyUsage(counts);
           failure.annotate(output);
-          endWithError(vendorErrorMessage(failure), "error", [failure.retirement], false);
+          endWithError(failure.message, "error", [failure.retirement], false);
           return;
         }
         bridge.applyResult(result, counts);
@@ -614,7 +762,7 @@ export function streamViaAcp(
     };
 
     // ---- 3. Continue a parked connection: answer the blocked tool calls
-    if (mode === "handoff") {
+    if (mode === "handoff" && live.failure === undefined) {
       // Validate the whole batch before answering any blocked tool call.
       let results: { id: string; tool: string; result: HandoffResult }[];
       try {
@@ -635,7 +783,9 @@ export function streamViaAcp(
       // receive, diagnose text delivery, and check that the first response
       // fits; otherwise say plainly that the result was not delivered, rather
       // than letting agy offload the warning itself.
-      results = results.map(({ id, tool, result }) => {
+      const prepared = results.map(({ id, tool, result }) => {
+        // agy's turn already ended without this result: nothing goes to agy for it (Pi keeps it).
+        if (live.isLate(id)) return { id, tool, result, facts: [] as ResultLossNotice[] };
         const guarded = guardResultImages(live.agentVersion, tool, result);
         let outgoing = guarded.result;
         // The delivery notice is the first block and must stay whole on page 1.
@@ -645,8 +795,6 @@ export function streamViaAcp(
         let losses = [...resultLossNotices(live.agentVersion, tool, paged ? paged.first : result)];
         const refusal: ResultLossNotice[] = [];
         if (paged) {
-          logTransportFact(`agy receives ${tool}'s ${paged.event.bytes}-byte result as ${paged.event.pages} pages; Pi kept the full result.`, { repeat: true });
-          options?.recordResultPage?.(paged.event);
           outgoing = paged.first;
         } else if ((guarded.notices.length || outgoing.content.some(block => block.type === "image")) &&
           outgoingTextBytes(outgoing) > PAGE_BYTES) {
@@ -658,37 +806,35 @@ export function streamViaAcp(
           losses = losses.filter(loss => loss.surface === "log");
           refusal.push({
             surface: "screen", tool,
-            message: `agy could not be given ${tool}'s result: ${guarded.notices.length ? "with its image notice it" : "it holds an image, so it could not be paged, and it"} is too large for one tool result${guarded.notices.length ? " and could not be paged" : ""}; the model was told it has not seen the result. Pi kept the full result.`,
+            message: `agy's answer with ${tool}'s result is a refusal: ${guarded.notices.length ? "with its image notice it" : "it holds an image, so it could not be paged, and it"} is too large for one tool result${guarded.notices.length ? " and could not be paged" : ""}, so the refusal says the model has not seen it. Pi kept the full result.`,
           });
         }
-        for (const loss of [...losses, ...guarded.notices, ...refusal]) {
-          options?.recordResultNotice?.(loss);
-          if (loss.surface === "screen") notice(loss.message);
-          else logTransportFact(loss.message);
-        }
-        return { id, tool, result: outgoing };
+        return { id, tool, result: outgoing, paged: paged?.event, facts: [...losses, ...guarded.notices, ...refusal] };
       });
-      const deliveries = results.map(({ id, result }) => live.deliverHandoffResult(id, result));
+      const deliveries = prepared.map(({ id, result }) => live.deliverHandoffResult(id, result));
       if (!deliveries.every(Boolean)) {
         failPiRequest("agy tether could not match a Pi tool result to its blocked call");
         await live.retire(["handoff_unconfirmed"]);
         return;
       }
+      // Facts describe the answer prepared for agy, and only answers that went
+      // to agy now or wait for the model's read in this turn; a result agy's
+      // turn ended without goes nowhere (Pi keeps it).
+      prepared.forEach(({ tool, paged, facts }, index) => {
+        if (paged) {
+          logTransportFact(`agy's answer with ${tool}'s ${paged.bytes}-byte result is ${paged.pages} pages; Pi kept the full result.`, { repeat: true });
+          options?.recordResultPage?.(paged);
+        }
+        for (const loss of facts) {
+          options?.recordResultNotice?.(loss);
+          if (loss.surface === "screen") notice(loss.message);
+          else logTransportFact(loss.message);
+        }
+      });
     }
 
-    live.attach(sink);
-
-    if (plan) {
-      try {
-        options?.signal?.throwIfAborted();
-        live.sendPrompt(plan.finalTurn, options?.recordUsageObservation);
-      } catch (error) {
-        finishEpisode();
-        await live.retire([plan.stagedTurns.length ? "staged_turn_failed" : "prompt_not_sent"]);
-        throw error;
-      }
-    }
-
+    // Listen for an abort before replaying anything buffered: a replayed
+    // handoff or prompt end can finish the episode synchronously.
     if (options?.signal) {
       abortHandler = () => {
         if (finished) return;
@@ -700,6 +846,19 @@ export function streamViaAcp(
       if (options.signal.aborted) { abortHandler(); return; }
     }
 
+    live.attach(sink);
+
+    if (plan && !finished) {
+      try {
+        options?.signal?.throwIfAborted();
+        live.sendPrompt(plan.finalTurn, options?.recordUsageObservation);
+      } catch (error) {
+        finishEpisode();
+        await live.retire([plan.stagedTurns.length ? "staged_turn_failed" : "prompt_not_sent"]);
+        throw error;
+      }
+    }
+
     await finishedPromise;
   }
 
@@ -707,9 +866,19 @@ export function streamViaAcp(
     try {
       await runOnce();
     } catch (error: unknown) {
+      // A request that failed leaves no prompt waiting on it: the instance it
+      // took is settled unless an episode, the park or a retirement owns it;
+      // before taking, the prompt it would have continued is settled.
+      if (taken) {
+        if (!taken.retired && !taken.attached && !isParked(taken)) {
+          taken.cancel();
+          void taken.retire(["request_failed"]);
+        }
+      } else if (!tookParked && options?.sessionId) settleEndedRun(options.sessionId);
       if (options?.signal?.aborted) failPiRequest("Request aborted", "aborted");
       else if (error instanceof VendorPromptFailure)
-        failPiRequest(vendorErrorMessage(error), "error", error);
+        failPiRequest(error.message, "error", error);
+      // One boundary for every error that reaches Pi: after a tool may have run, nothing retryable stays in errorMessage.
       else failPiRequest(error instanceof Error ? error.message : "Unexpected error in streamViaAcp");
     }
   })();

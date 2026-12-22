@@ -57,7 +57,7 @@ it("retires once on low host MemAvailable even with a small agy", () => {
   files.set("/proc/61/status", status.replace("8069016", "251520").replace("7952648", "135152"));
   tick();
   expect(guard).toHaveBeenCalledOnce();
-  expect(guard).toHaveBeenCalledWith(expect.stringMatching(/host memory.*RssAnon 135,152 KiB.*RssFile 116,368 KiB.*RssShmem 0 KiB/));
+  expect(guard).toHaveBeenCalledWith(expect.stringMatching(/host memory.*RssAnon 135152 KiB.*RssFile 116368 KiB.*RssShmem 0 KiB/));
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -92,7 +92,9 @@ it("off disables both retirement conditions, not RSS and OOM evidence", () => {
   expect(describeKill("SIGKILL")).not.toMatch(/likely out of memory/);
   files.set(events, "oom_kill 10\n");
   proc.emit("exit", null, "SIGKILL");
-  expect(describeKill("SIGKILL")).toMatch(/SIGKILL.*RssAnon 7,952,648 KiB.*likely out of memory/);
+  (proc.stdout as any)?.end();
+  proc.emit("close", null, "SIGKILL");
+  expect(describeKill("SIGKILL")).toMatch(/SIGKILL.*RssAnon 7952648 KiB.*likely out of memory/);
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -106,7 +108,7 @@ it("uses an explicit KiB reserve and explains invalid configuration", () => {
   tick();
   expect(guard).toHaveBeenCalledOnce();
   vi.stubEnv(env, "9e8");
-  expect(memoryGuardDoctor()).toMatch(/2,371,460 KiB.*invalid/);
+  expect(memoryGuardDoctor()).toMatch(/2371460 KiB.*invalid/);
 });
 
 it("reports signals without attributing OOM without the appropriate evidence", () => {

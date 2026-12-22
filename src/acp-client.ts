@@ -10,6 +10,7 @@
 
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
+import { stopProcess } from "./process-manager.js";
 import { appendFileSync } from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import { isResponse, isServerRequest, parseFrame, type RpcMessage } from "./stream-parser.js";
@@ -43,6 +44,11 @@ export class AcpClient {
   >();
   private readonly rl;
   private disposed = false;
+  /** Set by `close`: no new work and no updates; responses to requests already sent still correlate until output drains. */
+  private closing?: string;
+  /** Set at process exit: no new work; what agy wrote before exiting is still read until output drains. */
+  private exitReason?: string;
+  private drained = false;
 
   constructor(
     readonly proc: ChildProcess,
@@ -55,16 +61,32 @@ export class AcpClient {
       /* the exit handler owns the diagnostic */
     });
     // A process that dies mid-request must reject every waiter, not hang them.
-    proc.once("exit", (code, signal) =>
-      this.dispose(
-        signal ? this.describeKill(signal) : `agy acp exited (${code ?? "unknown"}) before answering`,
-      ),
-    );
+    // Its output can still hold a response written just before exit, so the
+    // waiters are released when this reader has drained agy's stdout, whatever
+    // other descriptors (stderr held by a descendant) stay open.
+    proc.once("exit", (code, signal) => {
+      this.exitReason = signal ? this.describeKill(signal) : `agy acp exited (${code ?? "unknown"}) before answering`;
+    });
+    this.rl.once("close", () => {
+      this.drained = true;
+      if (this.closing || this.exitReason || proc.exitCode !== null || proc.signalCode !== null) {
+        this.dispose(this.closing ?? this.exitReason ?? "agy acp closed its output before answering");
+        return;
+      }
+      // agy closed its output but lives: it can answer nothing more. Take no
+      // new work and stop it. Its exit often follows a moment later on its
+      // own (a kill signal, the memory guard): the waiters get that reason,
+      // or the plain one when the exit is this stop's SIGTERM.
+      const drainedReason = "agy acp closed its output before answering";
+      this.closing = drainedReason;
+      proc.once("exit", (_code, signal) => this.dispose(signal === "SIGTERM" ? drainedReason : this.exitReason ?? drainedReason));
+      void stopProcess(proc).catch(() => {});
+    });
     proc.once("error", (error) => this.dispose(`agy acp failed: ${error.message}`));
   }
 
   request(method: string, params: unknown): Promise<any> {
-    if (this.disposed) return Promise.reject(new Error("ACP connection closed"));
+    if (this.disposed || this.closing || this.exitReason) return Promise.reject(new Error("ACP connection closed"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -87,7 +109,7 @@ export class AcpClient {
   }
 
   private write(message: unknown): void {
-    if (this.disposed) return;
+    if (this.disposed || this.closing || this.exitReason) return;
     this.record("out", message);
     try {
       this.proc.stdin!.write(`${JSON.stringify(message)}\n`);
@@ -110,6 +132,9 @@ export class AcpClient {
       this.handlers.onDiagnostic(`agy ACP frame: ${frame.fault}`, "warn");
       return;
     }
+    // Closing: only answers to requests already sent are still taken.
+    // After exit, agy can no longer act on a client request: none is taken.
+    if ((this.closing && !isResponse(frame)) || (this.exitReason && isServerRequest(frame))) return;
     if (isResponse(frame)) {
       const id = Number(frame.id);
       const waiter = this.pending.get(id);
@@ -186,10 +211,26 @@ export class AcpClient {
     return options.find((option) => option?.kind === "allow_once")?.optionId;
   }
 
+  /**
+   * Stop accepting work: no new requests, updates or client requests. A
+   * response to a request already sent (a cancelled prompt's terminal) is
+   * still correlated until agy's output drains, then the rest are rejected.
+   */
+  close(reason: string): void {
+    if (this.disposed || this.closing) return;
+    this.closing = reason;
+    if (this.drained) this.dispose(reason);
+  }
+
+  private finish: () => void = () => {};
+  /** Settles once the connection is disposed: every waiter answered or rejected, nothing more read. */
+  readonly finished = new Promise<void>(resolve => { this.finish = resolve; });
+
   /** Reject every outstanding request: the connection is gone. */
   dispose(reason = "ACP connection closed"): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.finish();
     this.rl.close();
     for (const [, waiter] of this.pending) waiter.reject(new Error(reason));
     this.pending.clear();

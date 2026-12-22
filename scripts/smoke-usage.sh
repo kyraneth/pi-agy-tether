@@ -41,6 +41,7 @@ run_pi() (
     SMOKE_PI_WORKSPACE="$root/cwd" SMOKE_USAGE_FIXTURE="$repo/tests/fixtures/agy-1.5.24.json" \
     SMOKE_USAGE_EXIT_MARKER="$marker" SMOKE_GEMINI_DIR_LOG="$root/gemini-dirs.txt" \
     FLATTRACE_DIR="$root/trace" FLATTRACE_PI_STRICT=1 \
+    ${PI_TETHER_RUNTIME_DIR:+"PI_TETHER_RUNTIME_DIR=$PI_TETHER_RUNTIME_DIR"} \
     "$pi" -ne -ns -np -nc --no-mcp --no-tools -e "$repo/index.ts" "$@" \
     --session "$root/turn.jsonl" --model pi-agy-tether/gemini-4-neon --mode json 'Recorded usage test.' \
     < /dev/null > "$root/events.jsonl"

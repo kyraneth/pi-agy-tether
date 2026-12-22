@@ -3,11 +3,14 @@
  *
  * The tether never launches the user's own configuration: every invocation,
  * including `/agy-login`, passes the tether's dedicated `--gemini-dir`
- * (src/data-dir.ts), its `--app-data-dir` leaf and auto-update off. Model work
+ * (src/data-dir.ts), its `--app-data-dir` leaf and auto-update off, on the
+ * executable from PI_AGY_TETHER_CLI, a pinned copy, or PATH. Model work
  * also gets a private log file and a private per-session workspace.
  */
 
 import spawn from "cross-spawn";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import {
   accessSync,
   chmodSync,
@@ -21,10 +24,11 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
-import { APP_DATA_NAME, appDataDir, ensureAppDataDir, geminiDir, sessionDir } from "./data-dir.js";
+import { APP_DATA_NAME, appDataDir, ensureAppDataDir, geminiDir, sessionDir, tetherHome } from "./data-dir.js";
+import { recordStatus } from "./cli-status.js";
 
 /** Executable override for tests and the isolated proof. */
 export const CLI_ENV = "PI_AGY_TETHER_CLI";
@@ -38,13 +42,101 @@ export function cliPathKey(env: NodeJS.ProcessEnv): string {
   );
 }
 
+/**
+ * A pinned agy: `agy-cli.json` in the tether's data directory names one
+ * executable, so the tether keeps running the build that was checked even when
+ * another install of agy updates itself. Written by whoever places the copy;
+ * the tether only reads it. Fields besides `path` describe the copy.
+ */
+export const PINNED_CLI_FILE = "agy-cli.json";
+
+export interface PinnedCli {
+  path: string;
+  version?: string;
+  sha256?: string;
+  source?: string;
+}
+
+export function pinnedCliPath(): string {
+  return join(tetherHome(), PINNED_CLI_FILE);
+}
+
+/** The pin, if there is one. A pin that cannot be used stops here: the tether never falls back to another agy. */
+export function pinnedCli(): PinnedCli | undefined {
+  const file = pinnedCliPath();
+  // Only a file that is not there at all means "no pin": a link whose target
+  // is gone is a broken pin, not permission to run another agy.
+  try {
+    lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`The pinned agy file ${file} cannot be checked (${(error as NodeJS.ErrnoException).code ?? "error"}). Fix it or remove it to use agy on PATH.`);
+  }
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    throw new Error(`The pinned agy file ${file} cannot be read (${(error as NodeJS.ErrnoException).code ?? "error"}). Fix it or remove it to use agy on PATH.`);
+  }
+  let pin: unknown;
+  try { pin = JSON.parse(text); } catch { pin = undefined; }
+  const path = (pin as { path?: unknown } | undefined)?.path;
+  if (!pin || typeof pin !== "object" || typeof path !== "string" || !isAbsolute(path))
+    throw new Error(`The pinned agy file ${file} must be a JSON object whose "path" is an absolute path to agy. Fix it or remove it to use agy on PATH.`);
+  const field = (key: string) => {
+    const value = (pin as Record<string, unknown>)[key];
+    return typeof value === "string" ? value : undefined;
+  };
+  return { path, version: field("version"), sha256: field("sha256"), source: field("source") };
+}
+
+/** Where the executable comes from: the environment variable, the pin, or PATH. */
+export type CliSource = "env" | "pinned" | "path";
+
 /** Resolve the executable the child receives, without running it. */
 export function resolveCli(env: NodeJS.ProcessEnv = process.env): string {
+  return resolveCliWithSource(env).path;
+}
+
+export function resolveCliWithSource(env: NodeJS.ProcessEnv = process.env): { path: string; source: CliSource } {
   const override = env[CLI_ENV];
   if (override) {
-    accessSync(override, constants.X_OK);
-    return realpathSync(override);
+    const problem = executableProblem(override);
+    if (problem) throw new Error(`${CLI_ENV} names ${override}, which is not an executable file (${problem}).`);
+    return { path: realpathSync(override), source: "env" };
   }
+  const pin = pinnedCli();
+  if (pin) {
+    const problem = executableProblem(pin.path);
+    if (problem) throw new Error(`The pinned agy ${pin.path} (named in ${pinnedCliPath()}) is not an executable file (${problem}). Place it again or remove the pin to use agy on PATH.`);
+    return { path: realpathSync(pin.path), source: "pinned" };
+  }
+  return { path: resolveOnPath(env), source: "path" };
+}
+
+/** Why a path cannot be run as agy: it must be a regular file this user may execute. */
+function executableProblem(path: string): string | undefined {
+  try {
+    if (!statSync(path).isFile()) return "not a regular file";
+    accessSync(path, constants.X_OK);
+    return undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code ?? "error";
+  }
+}
+
+/**
+ * Start agy and, once the child has actually started, record which executable
+ * it was: status shows what ran, never an attempt that failed to start.
+ */
+function launch(args: string[], options: Parameters<typeof spawn>[2]): ChildProcess {
+  const cli = resolveCliWithSource();
+  const proc = spawn(cli.path, args, options);
+  proc.once("spawn", () => recordStatus({ binary: cli.path, binarySource: cli.source }));
+  return proc;
+}
+
+function resolveOnPath(env: NodeJS.ProcessEnv): string {
   const windows = process.platform === "win32";
   const extensions = windows
     ? (env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";")
@@ -73,8 +165,31 @@ export function resolveCli(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** Startup validation: fail loudly at load time, not on the first turn. */
-export function validateCliPresence(): string {
-  return resolveCli();
+export function validateCliPresence(): { path: string; source: CliSource } {
+  return resolveCliWithSource();
+}
+
+/** For `/agy-doctor`: whether the pinned file is still the one recorded when it was placed. */
+export async function pinnedCliCheck(): Promise<string> {
+  let pin: PinnedCli | undefined;
+  try {
+    pin = pinnedCli();
+  } catch (error) {
+    return `pinned agy: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (!pin) return `pinned agy: none (${pinnedCliPath()} absent); agy comes from ${process.env[CLI_ENV] ? CLI_ENV : "PATH"}`;
+  const head = `pinned agy${process.env[CLI_ENV] ? ` (inactive: ${CLI_ENV} takes precedence)` : ""}: ${pin.path}${pin.version ? `, version ${pin.version} as recorded` : ""}${pin.source ? `, copied from ${pin.source}` : ""}`;
+  if (!pin.sha256) return `${head}; no sha256 recorded, so the file is not checked`;
+  try {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(pin.path)) hash.update(chunk as Buffer);
+    const actual = hash.digest("hex");
+    return actual === pin.sha256.toLowerCase()
+      ? `${head}; sha256 matches the record (${actual.slice(0, 16)}…)`
+      : `${head}; sha256 DIFFERS from the record: ${actual} now, ${pin.sha256} recorded. The file changed after it was placed.`;
+  } catch (error) {
+    return `${head}; it cannot be read to check (${(error as NodeJS.ErrnoException).code ?? "error"})`;
+  }
 }
 
 /**
@@ -203,7 +318,6 @@ export interface SpawnInput {
 }
 
 export function spawnAgy(input: SpawnInput): ChildProcess {
-  const bin = resolveCli();
   mkdirSync(sessionDir(input.sessionId), { recursive: true, mode: 0o700 });
   const args = [
     ...acpArgs(),
@@ -213,7 +327,7 @@ export function spawnAgy(input: SpawnInput): ChildProcess {
     input.agentName,
     "--include-default-customizations=false",
   ];
-  const proc = spawn(bin, args, {
+  const proc = launch(args, {
     cwd: input.cwd,
     env: cliEnvironment(),
     stdio: ["pipe", "pipe", "pipe"],
@@ -237,7 +351,7 @@ function acpArgs(): string[] {
 export function spawnAcpProbe(cwd: string): ChildProcess {
   // agy never starts in the home without the tether's strict settings file.
   preparePrivateConfig();
-  return spawn(resolveCli(), acpArgs(), {
+  return launch(acpArgs(), {
     cwd,
     env: cliEnvironment(),
     stdio: ["pipe", "pipe", "pipe"],
@@ -256,7 +370,7 @@ export function loginArgs(): string[] {
 export function spawnAgyLogin(cwd: string): ChildProcess {
   // agy never starts in the home without the tether's strict settings file.
   preparePrivateConfig();
-  return spawn(resolveCli(), loginArgs(), {
+  return launch(loginArgs(), {
     cwd,
     env: cliEnvironment(),
     stdio: ["pipe", "pipe", "pipe"],

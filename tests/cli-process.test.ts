@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { callState } from "./fixtures/cli-state.js";
 import { CliProcess } from "../src/cli-process.js";
 
 describe("eager MCP permission", () => {
@@ -61,7 +62,7 @@ describe("denied-call attribution", () => {
     sessionId, toolCall: { name: "call_mcp_tool", toolCallId: "c", rawInput: { ServerName: "pi", ToolName: "write", Arguments: {} } },
   });
   it("charges only this session's real prompt: staged, foreign and drained calls never reach the next episode", () => {
-    const self: any = Object.assign(Object.create(CliProcess.prototype), {
+    const self: any = Object.assign(Object.create(CliProcess.prototype), callState(), {
       sessionId: "bound", input: { tools: [{ name: "read" }] }, promptInFlight: true, activeAcpCalls: new Map(),
       stagedCapture: {},
     });
@@ -76,7 +77,7 @@ describe("denied-call attribution", () => {
   });
 
   it("starts each sent prompt with no denials left over from an undrained episode", () => {
-    const self: any = Object.assign(Object.create(CliProcess.prototype), {
+    const self: any = Object.assign(Object.create(CliProcess.prototype), callState(), {
       sessionId: "bound", input: { tools: [{ name: "read" }] }, promptInFlight: true, activeAcpCalls: new Map(),
       handoffWitnesses: new Map(), appDataDirPath: "/nonexistent", agentVersion: "1.5.30",
       startPrompt: () => new Promise(() => {}),

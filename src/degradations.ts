@@ -41,7 +41,7 @@ export function transportDoctor(): string {
     `Strict mode: ${strictTransport() ? "on" : "off"}.`,
     "When present, agy moves Pi's ‘running inside Pi’ line and <docs> text to the first user prompt to work around the gateway.",
     TOOL_CATALOG_FACT, EMPTY_CATALOG_FACT, GENERATION_CONTROLS_FACT, RESULT_FRAMING_FACT,
-    `agy does not deliver long tool results whole, so text results over ${PAGE_BYTES.toLocaleString("en-US")} bytes reach it as pages the model reads with ${PAGE_TOOL}. Pi keeps full results. agy 1.5.30 and 1.6.0 show the model images in tool results only up to 10,240 bytes; a larger image is removed and the result starts with a line telling the model it has not seen it. An unmeasured agy version gets the most recently measured cap, and the notice says so. A result that still cannot reach the model whole is stated as not delivered.`,
+    `agy does not deliver long tool results whole, so text results over ${PAGE_BYTES.toLocaleString("en-US")} bytes reach it as pages the model reads with ${PAGE_TOOL}. Pi keeps full results. ${measuredImageCaps()}; a larger image is removed and the result starts with a line telling the model it has not seen it. An unmeasured agy version gets the most recently measured cap, and the notice says so. A result that still cannot reach the model whole is stated as not delivered.`,
     `Route diagnostics (when writable): ${transportLogPath()}`,
   ].join("\n");
 }
@@ -94,9 +94,17 @@ const formatBytes = new Intl.NumberFormat("en-US").format;
 // model: on 1.5.30 an image of up to 10,240 decoded bytes is attached for the
 // model, and from 10,241 bytes agy saves it to a private file and the model
 // gets only a "[Resource offloaded to file://…]" line it cannot open. The
-// result's text does not count toward the limit. 1.6.0 measured the same
-// (10,240 B seen, 10,241 B offloaded and not seen).
-const measuredImageLimitBytes: ReadonlyMap<string, number> = new Map([["1.5.30", 10_240], ["1.6.0", 10_240]]);
+// result's text does not count toward the limit. 1.6.0 and 1.6.1 measured the
+// same (10,240 B seen, 10,241 B offloaded and not seen).
+const measuredImageLimitBytes: ReadonlyMap<string, number> = new Map([["1.5.30", 10_240], ["1.6.0", 10_240], ["1.6.1", 10_240]]);
+
+/** The measured caps in words, grouped by cap, e.g. "agy 1.5.30, 1.6.0 and 1.6.1 show the model images in tool results only up to 10,240 bytes". */
+function measuredImageCaps(measured: ReadonlyMap<string, number> = measuredImageLimitBytes): string {
+  const byCap = new Map<number, string[]>();
+  for (const version of [...measured.keys()].sort(compareVersions)) byCap.set(measured.get(version)!, [...(byCap.get(measured.get(version)!) ?? []), version]);
+  const list = (items: string[]) => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+  return [...byCap].map(([cap, versions]) => `agy ${list(versions)} ${versions.length === 1 ? "shows" : "show"} the model images in tool results only up to ${formatBytes(cap)} bytes`).join("; ");
+}
 
 // Measurement keys are complete numeric release versions ("1.6.0"); the
 // ordering below is defined only for those. A running version is never
@@ -136,6 +144,8 @@ export type ResultLossNotice = {
   message: string;
   surface: "log" | "screen";
   tool?: string;
+  /** Pi's call ids the notice is about, so two calls of one tool stay distinguishable. */
+  toolCallIds?: string[];
   image?: ImageNotDelivered;
 };
 
@@ -188,7 +198,7 @@ export function guardResultImages<R extends { content: ResultBlock[]; isError?: 
       `You have not seen ${them}. Do not describe ${them} or claim any visual inspection of ${them}; say that you could not see ${them}.]`;
   const notices = affected.map((image): ResultLossNotice => ({
     surface: "screen", tool, image,
-    message: `agy ${version} did not show the model ${tool}'s ${formatBytes(image.bytes)}-byte image (limit ${formatBytes(limit)} bytes${cap.verified ? "" : `, last measured on agy ${cap.measuredOn}; unverified for ${version}`}); the model was told it has not seen it. Pi kept the full result.`,
+    message: `agy ${version} cannot show the model ${tool}'s ${formatBytes(image.bytes)}-byte image (limit ${formatBytes(limit)} bytes${cap.verified ? "" : `, last measured on agy ${cap.measuredOn}; unverified for ${version}`}); agy's answer with that result leaves it out and says the model has not seen it. Pi kept the full result.`,
   }));
   return { result: { ...result, content: [{ type: "text", text: line }, ...content] }, notices };
 }
